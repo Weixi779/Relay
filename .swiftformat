@@ -1,0 +1,21 @@
+# 只启用这份模板管理的排版规则。编译器版本和语言模式由使用方声明。
+--min-version 0.61.0
+--swift-version 6.2
+--language-mode 6
+--rules consecutiveBlankLines,indent,linebreakAtEndOfFile,linebreaks,spaceAroundOperators,spaceInsideBraces,trailingCommas,trailingSpace,wrapArguments,wrapEnumCases
+
+--indent 4
+--linebreaks lf
+--ifdef preserve
+--ranges preserve
+
+--wrap-arguments before-first
+--wrap-parameters before-first
+--allow-partial-wrapping false
+--closing-paren balanced
+--call-site-paren balanced
+--wrap-collections disabled
+--wrap-enum-cases with-values
+--trailing-commas always
+
+--exclude **/.build,**/.swiftpm,**/DerivedData
