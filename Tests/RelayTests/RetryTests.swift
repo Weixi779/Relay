@@ -37,6 +37,18 @@ private actor CounterActor {
     }
 }
 
+private struct AutoAdvancingRetryClock: Clock {
+    let timeline = TestClock()
+
+    var now: TestClock.Instant { timeline.now }
+    var minimumResolution: Duration { timeline.minimumResolution }
+
+    func sleep(until deadline: TestClock.Instant, tolerance: Duration?) async throws {
+        timeline.advance(by: max(.zero, now.duration(to: deadline)))
+        try await timeline.sleep(until: deadline, tolerance: tolerance)
+    }
+}
+
 @Suite
 struct RetryTests {
     @Test
@@ -138,6 +150,28 @@ struct RetryTests {
             }
         }
         #expect(attempts == 1)
+    }
+
+    @Test
+    func elapsedLimitExceededWhileComputingBackoffSkipsSleep() async {
+        let clock = AutoAdvancingRetryClock()
+        let backoff = Backoff.custom { _ in
+            clock.timeline.advance(by: .seconds(3))
+            return .seconds(1)
+        }
+
+        await #expect(
+            throws: RetryExhaustedError(reason: .elapsedLimitReached, attempts: 1, elapsed: .seconds(3)),
+        ) {
+            try await withRetry(
+                elapsed: .max(.seconds(2)),
+                backoff: backoff,
+                clock: clock,
+            ) { () -> RetryResult<String> in
+                .retry
+            }
+        }
+        #expect(clock.timeline.sleepDurations.isEmpty)
     }
 
     @Test
@@ -253,12 +287,12 @@ struct RetryTests {
         #expect(decisionCalls == 0)
 
         let cancelledTask = Task {
-            try await withRetry(attempts: .max(3)) {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await withRetry(attempts: .max(3)) {
                 operationCalls += 1
                 return "should not run"
             }
         }
-        cancelledTask.cancel()
         await #expect(throws: CancellationError.self) {
             _ = try await cancelledTask.value
         }
@@ -306,5 +340,150 @@ struct RetryTests {
         let actor = CounterActor()
         let count = try await actor.runRetry()
         #expect(count == 3)
+    }
+
+    // MARK: - RetryResult (Polling)
+
+    @Test
+    func retryResultPollsUntilDoneWithoutThrowingFakeErrors() async throws {
+        let clock = TestClock()
+
+        let task = Task {
+            var attempts = 0
+            return try await withRetry(
+                attempts: .unlimited,
+                backoff: .constant(.seconds(1)),
+                clock: clock,
+            ) { () async throws -> RetryResult<String> in
+                attempts += 1
+                return attempts < 3 ? .retry : .done("ready")
+            }
+        }
+
+        try await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(1))
+
+        try await clock.waitForSleepCount(2)
+        clock.advance(by: .seconds(1))
+
+        let value = try await task.value
+        #expect(value == "ready")
+        #expect(clock.sleepDurations == [.seconds(1), .seconds(1)])
+    }
+
+    @Test
+    func retryResultSupportsPerStepBackoffOverrideAndTransientErrors() async throws {
+        let clock = TestClock()
+
+        let task = Task {
+            var attempts = 0
+            return try await withRetry(
+                attempts: .unlimited,
+                elapsed: .max(.seconds(10)),
+                backoff: .constant(.seconds(1)),
+                clock: clock,
+                decision: { error, _ in
+                    if let sample = error as? SampleError, sample == .transient {
+                        return .retry(after: .seconds(2))
+                    }
+                    return .stop
+                },
+            ) { () async throws -> RetryResult<String> in
+                attempts += 1
+                switch attempts {
+                case 1: return .retry(after: .seconds(3))
+                case 2: throw SampleError.transient
+                default: return .done("extracted")
+                }
+            }
+        }
+
+        try await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(3))
+
+        try await clock.waitForSleepCount(2)
+        clock.advance(by: .seconds(2))
+
+        let payload = try await task.value
+        #expect(payload == "extracted")
+        #expect(clock.sleepDurations == [.seconds(3), .seconds(2)])
+    }
+
+    @Test
+    func retryResultThrowsRetryExhaustedErrorOnAttemptAndElapsedLimits() async throws {
+        var attempts = 0
+        await #expect(
+            throws: RetryExhaustedError(reason: .attemptsExhausted, attempts: 2, elapsed: .zero),
+        ) {
+            _ = try await withRetry(
+                attempts: .max(2),
+                backoff: .none,
+                clock: TestClock(),
+            ) { () async throws -> RetryResult<String> in
+                attempts += 1
+                return .retry
+            }
+        }
+        #expect(attempts == 2)
+
+        let clock = TestClock()
+        let task = Task {
+            try await withRetry(
+                attempts: .unlimited,
+                elapsed: .max(.seconds(2)),
+                backoff: .constant(.seconds(1)),
+                clock: clock,
+            ) { () async throws -> RetryResult<String> in
+                .retry
+            }
+        }
+
+        try await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(1))
+
+        await #expect(
+            throws: RetryExhaustedError(reason: .elapsedLimitReached, attempts: 2, elapsed: .seconds(1)),
+        ) {
+            _ = try await task.value
+        }
+    }
+
+    @Test
+    func retryResultStopsBeforeNextAttemptWhenSleepWakesLate() async throws {
+        let clock = TestClock()
+
+        let task = Task {
+            try await withRetry(
+                attempts: .unlimited,
+                elapsed: .max(.seconds(2)),
+                backoff: .constant(.seconds(1)),
+                clock: clock,
+            ) { () async throws -> RetryResult<String> in
+                .retry
+            }
+        }
+
+        try await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(3))
+
+        await #expect(
+            throws: RetryExhaustedError(reason: .elapsedLimitReached, attempts: 1, elapsed: .seconds(3)),
+        ) {
+            _ = try await task.value
+        }
+    }
+
+    @Test
+    @MainActor
+    func retryResultInheritsMainActorIsolationForNonSendableValues() async throws {
+        var attempts = 0
+        let box = try await withRetry(attempts: .max(3)) { () async throws -> RetryResult<NonSendableBox> in
+            MainActor.assertIsolated()
+            attempts += 1
+            return attempts < 2 ? .retry : .done(NonSendableBox(99))
+        }
+
+        #expect(box.value == 99)
+        #expect(attempts == 2)
     }
 }

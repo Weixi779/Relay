@@ -30,23 +30,23 @@
   - [x] 收纯 `Backoff` 职责：`duration(...)` 返回非可选 `Duration`，补齐常用工厂默认参数（`multiplier = 2`、`offset = .zero`），链式修饰使用 `consuming`。
   - [x] 补齐 `ClampTransform`、`JitterTransform` 与负数 `attempt` 校验。
 - [x] **实现 `RelayTesting.TestClock`**：基于 `Synchronization.Mutex` + `CheckedContinuation` 的确定性虚拟时钟，支持 `advance(by:)` 与睡眠期无竞态取消。
-- [x] **重设计 `withRetry` 与 `withPolling` API**：
+- [x] **重设计 `withRetry`（统一覆盖故障重试与值轮询）**：
   - [x] 使用 `nonisolated(nonsending)` 继承调用方 actor isolation（支持 `@MainActor` / `actor` 内零摩擦调用与非 `Sendable` 返回值）。
-  - [x] 参数扁平化，`operation` 尾随闭包置后，决策闭包支持 `async`。
-  - [x] 划清语义边界：`withRetry` 面向失败重试，`withPolling` 面向值演进（支持 `.finish(Output)` 提取最终值 + `until` 极简重载 + `PollExhaustedError`）。
-  - [x] 取消边界加固（循环入口检查取消，`CancellationError` 绝不进入重试）与泛型 `Clock` 注入。
+  - [x] 参数扁平化，`operation` 尾随闭包置后，错误决策闭包支持 `async`。
+  - [x] 引入 `RetryResult<Value>`（`.done(Value)` / `.retry`）与 `RetryExhaustedError`，让 `withRetry` 自然覆盖值轮询（不再抛假错误，也不用平行维护 `withPolling`）。
+  - [x] 取消边界加固（循环入口、异步决策后均检查取消，`CancellationError` 绝不进入重试）与泛型 `Clock` 注入。
 - [x] **补全 Phase 1 Swift Testing 单测**：覆盖溢出饱和、确定性时序、取消传播、以及 `@MainActor` / 自定义 `actor` 下的非 `Sendable` 隔离继承测试。
 
 ---
 
 ## Phase 2：结构化竞速与真超时
 
-- [ ] **实现 `withTimeout` 原语**：
-  - [ ] 基于 `withThrowingTaskGroup` 实现操作与计时器竞速，胜出后 `group.cancelAll()`。
-  - [ ] 严格区分「外部取消（`CancellationError`）」与「超时（`TimeoutError`）」。
-  - [ ] 实践 **`sending` 区域隔离（SE-0430）**：支持子任务通过 `sending` 返回非 `Sendable` 对象，权衡 TaskGroup 与 `nonisolated(nonsending)` 的边界。
-- [ ] **组合验证 `withTimeout` + `withRetry` / `withPolling`**：通过正交嵌套实现单次 attempt 超时（可重试）与外层总超时（中断 in-flight 操作）。
-- [ ] *（可选）* 实现 `withHedging`（对冲请求，结合 `Backoff` 动态派生备份子任务）。
+- [x] **实现 `withTimeout` 原语**：
+  - [x] 基于 `withThrowingTaskGroup` 实现操作与计时器竞速，胜出后 `group.cancelAll()`。
+  - [x] 严格区分「外部取消（`CancellationError`）」与「超时（`TimeoutError`）」。
+  - [x] 对齐标准库 `TaskGroup` 并发契约（`R: Sendable`，拒绝使用 `@unchecked Sendable` 绕过编译器检查）。
+- [x] **组合验证 `withTimeout` + `withRetry`**：通过正交嵌套实现单次 attempt 超时（可重试）与外层总超时（中断 in-flight 操作）。
+- [x] *（可选）* 实现 `withHedging`（对冲请求，结合 `Backoff` 动态派生备份子任务）。
 
 ---
 
