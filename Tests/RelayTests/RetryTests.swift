@@ -8,7 +8,7 @@
 
 import Testing
 import Relay
-import RelayTesting
+@testable import RelayTesting
 
 private enum SampleError: Error, Equatable {
     case transient
@@ -93,10 +93,10 @@ struct RetryTests {
         }
 
         try await clock.waitForSleepCount(1)
-        #expect(clock.advanceToNextSleep() == .seconds(1))
+        clock.advance(by: .seconds(1))
 
         try await clock.waitForSleepCount(2)
-        #expect(clock.advanceToNextSleep() == .seconds(2))
+        clock.advance(by: .seconds(2))
 
         let result = try await task.value
         #expect(result == 3)

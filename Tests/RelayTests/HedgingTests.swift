@@ -9,7 +9,7 @@
 import Synchronization
 import Testing
 import Relay
-import RelayTesting
+@testable import RelayTesting
 
 private enum HedgeSampleError: Error, Equatable {
     case failed(Int)

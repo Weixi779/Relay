@@ -172,6 +172,35 @@ PollDecision.retry(backoff: .constant(.seconds(1)))
 
 Use the decision callback to decide which errors should retry and which should stop. More structured policy APIs can be layered on later without changing the core model.
 
+## Testing
+
+Relay defaults to `ContinuousClock`. Pass the clock from `withTestClock` to the request to test ten seconds of backoff without waiting ten real seconds.
+
+```swift
+import Relay
+import RelayTesting
+import Testing
+
+@Test func retryWithoutRealDelay() async throws {
+    let value = try await withTestClock { clock in
+        var ready = false
+        let result = try await withRetry(
+            backoff: .constant(.seconds(10)),
+            clock: clock,
+        ) { () async throws -> RetryResult<Int> in
+            if ready { return .done(42) }
+            ready = true
+            return .retry
+        }
+        #expect(clock.now.offset == .seconds(10))
+        return result
+    }
+    #expect(value == 42)
+}
+```
+
+For requests sharing a clock, register operations synchronously with `scheduler.addTask` inside `withTestScheduler`. Each time the controlled queue drains, the scheduler wakes the earliest sleeper. It cannot guarantee the order of work on `MainActor`, external I/O, or independent tasks.
+
 ## License
 
 Resilience is available under the MIT license. See [LICENSE](LICENSE) for details.

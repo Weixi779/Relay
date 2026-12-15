@@ -7,7 +7,7 @@
 //
 
 import Testing
-import RelayTesting
+@testable import RelayTesting
 
 @Suite
 struct TestClockTests {
@@ -46,6 +46,8 @@ struct TestClockTests {
         #expect(clock.pendingSleepCount == 1)
 
         task.cancel()
+        task.cancel()
+        #expect(clock.pendingSleepCount == 0)
 
         await #expect(throws: CancellationError.self) {
             try await task.value
@@ -54,22 +56,46 @@ struct TestClockTests {
     }
 
     @Test
-    func waitForSleepCountPropagatesCancellationWithoutHanging() async {
+    func cancellingOneSleeperKeepsOtherDeadlines() async throws {
         let clock = TestClock()
+        let first = Task { try await clock.sleep(for: .seconds(3)) }
+        let second = Task { try await clock.sleep(for: .seconds(3)) }
+        let earliest = Task { try await clock.sleep(for: .seconds(1)) }
+        try await clock.waitForSleepCount(3)
 
-        let preCancelled = Task {
-            try await clock.waitForSleepCount(1)
-        }
-        preCancelled.cancel()
+        earliest.cancel()
         await #expect(throws: CancellationError.self) {
-            try await preCancelled.value
+            try await earliest.value
         }
+        clock.advance(by: .seconds(1))
+        #expect(clock.pendingSleepCount == 2)
+        clock.advance(by: .seconds(2))
+        #expect(clock.pendingSleepCount == 0)
+        try await first.value
+        try await second.value
+    }
 
+    @Test
+    func waitForSleepCountRejectsAnAlreadyCancelledTask() async {
+        let clock = TestClock()
         let waiting = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
             try await clock.waitForSleepCount(1)
         }
-        await Task.yield()
-        waiting.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await waiting.value
+        }
+    }
+
+    @Test
+    func waitForSleepCountPropagatesCancellationAfterSuspension() async {
+        let clock = TestClock()
+        let executor = TestExecutor()
+        let waiting = Task(executorPreference: executor) {
+            try await clock.waitForSleepCount(1)
+        }
+        // The serial executor can start this job only after the observer suspends.
+        await Task(executorPreference: executor) { waiting.cancel() }.value
         await #expect(throws: CancellationError.self) {
             try await waiting.value
         }

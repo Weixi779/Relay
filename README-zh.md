@@ -172,6 +172,35 @@ PollDecision.retry(backoff: .constant(.seconds(1)))
 
 调用方通过 decision callback 决定哪些错误继续 retry，哪些错误直接 stop。更结构化的 policy API 可以后续再叠加，但第一版核心模型先保持克制。
 
+## 测试
+
+生产环境默认使用 `ContinuousClock`。测试里用 `withTestClock` 创建独立的虚拟时钟，显式传给请求。下面的重试经过了 10 秒虚拟时间，测试无需实际等待。
+
+```swift
+import Relay
+import RelayTesting
+import Testing
+
+@Test func retryWithoutRealDelay() async throws {
+    let value = try await withTestClock { clock in
+        var ready = false
+        let result = try await withRetry(
+            backoff: .constant(.seconds(10)),
+            clock: clock,
+        ) { () async throws -> RetryResult<Int> in
+            if ready { return .done(42) }
+            ready = true
+            return .retry
+        }
+        #expect(clock.now.offset == .seconds(10))
+        return result
+    }
+    #expect(value == 42)
+}
+```
+
+多个请求共享时间时，用 `withTestScheduler` 同步调用 `scheduler.addTask` 登记操作。受控队列清空后，每次只唤醒一个最早到期的等待。跨到 `MainActor`、外部 I/O 或独立任务后，调度器无法保证这些工作的执行顺序。
+
 ## License
 
 Resilience 使用 MIT License。详情见 [LICENSE](LICENSE)。

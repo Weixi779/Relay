@@ -8,10 +8,13 @@
 
 import Synchronization
 
-/// A deterministic virtual clock for concurrency testing.
+/// A virtual clock scoped to ``withTestClock(_:)`` or ``withTestScheduler(_:)``.
 ///
-/// Built with `Synchronization.Mutex` and `CheckedContinuation` so sleeping tasks
-/// can be resumed deterministically via `advance(by:)` and cancelled without races.
+/// The clock starts at zero. After the scope exits, ``now`` retains its final
+/// value and new sleeps throw `CancellationError`.
+///
+/// Advancing and cancelling compete to remove a pending timer under the same lock.
+/// Only the caller that removed it signals the waiter, after releasing the lock.
 public final class TestClock: Clock, Sendable {
     public struct Instant: InstantProtocol, Sendable {
         public let offset: Duration
@@ -33,36 +36,48 @@ public final class TestClock: Clock, Sendable {
         }
     }
 
-    private struct Waiter {
-        let id: UInt64
-        let deadline: Instant
-        let continuation: CheckedContinuation<Void, any Error>
-    }
-
-    private struct SleepCountObserver {
-        let id: UInt64
+    private final class SleepCountObserver: Identifiable, Sendable {
         let targetCount: Int
-        let continuation: CheckedContinuation<Void, any Error>
-    }
+        let channel = AsyncStream<Never>.makeStream()
 
-    private struct State {
-        var now: Instant
-        var nextID: UInt64 = 1
-        var activeIDs: Set<UInt64> = []
-        var cancelledIDs: Set<UInt64> = []
-        var waiters: [UInt64: Waiter] = [:]
-        var recordedSleepDurations: [Duration] = []
-        var sleepObservers: [UInt64: SleepCountObserver] = [:]
-
-        mutating func allocateID() -> UInt64 {
-            let id = nextID
-            nextID &+= 1
-            activeIDs.insert(id)
-            return id
+        init(targetCount: Int) {
+            self.targetCount = targetCount
         }
     }
 
-    private let state: Mutex<State>
+    private struct State {
+        var now = Instant()
+        var timers = TimerQueue()
+        // Keep one notification outstanding even when several tasks register sleeps.
+        var advanceScheduled = false
+        var closed = false
+
+        // Manual clocks record sleeps for tests that deliberately simulate late wakeups.
+        var recordedSleepDurations: [Duration] = []
+        var sleepObservers: [ObjectIdentifier: SleepCountObserver] = [:]
+
+        mutating func recordSleep(until deadline: Instant) -> [SleepCountObserver] {
+            recordedSleepDurations.append(max(.zero, now.duration(to: deadline)))
+            var ready: [SleepCountObserver] = []
+            for (id, observer) in sleepObservers where recordedSleepDurations.count >= observer.targetCount {
+                sleepObservers.removeValue(forKey: id)
+                ready.append(observer)
+            }
+            return ready
+        }
+
+        mutating func advance(to instant: Instant) -> [TimerWaiter] {
+            now = instant
+            var due: [TimerWaiter] = []
+            while let next = timers.next, next.deadline <= now, let waiter = timers.pop() {
+                due.append(waiter)
+            }
+            return due
+        }
+    }
+
+    private let state = Mutex(State())
+    let executor: TestExecutor?
 
     public var minimumResolution: Duration { .nanoseconds(1) }
 
@@ -71,173 +86,95 @@ public final class TestClock: Clock, Sendable {
     }
 
     /// All sleep durations requested on this clock (measured relative to `now` at call time).
-    public var sleepDurations: [Duration] {
-        state.withLock { $0.recordedSleepDurations }
+    var sleepDurations: [Duration] {
+        precondition(executor == nil, "Only manual clocks record sleep durations")
+        return state.withLock { $0.recordedSleepDurations }
     }
 
     /// Number of tasks currently suspended in `sleep(until:tolerance:)`.
-    public var pendingSleepCount: Int {
-        state.withLock { $0.waiters.count }
+    var pendingSleepCount: Int {
+        state.withLock { $0.timers.count }
     }
 
-    public init(now: Instant = Instant()) {
-        self.state = Mutex(State(now: now))
+    init(executor: TestExecutor? = nil) {
+        self.executor = executor
     }
 
     public func sleep(until deadline: Instant, tolerance: Duration? = nil) async throws {
         try Task.checkCancellation()
 
-        let id = state.withLock { state -> UInt64 in
-            state.allocateID()
+        let (waiter, observers, schedule) = try state.withLock { state in
+            guard !state.closed else { throw CancellationError() }
+            let observers = executor == nil ? state.recordSleep(until: deadline) : []
+            let waiter = deadline > state.now ? state.timers.insert(at: deadline) : nil
+            let schedule = executor != nil && waiter != nil && !state.advanceScheduled
+            if schedule { state.advanceScheduled = true }
+            return (waiter, observers, schedule)
         }
 
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let (immediateResult, countObservers): (Result<Void, any Error>?, [CheckedContinuation<Void, any Error>]) = state.withLock { state in
-                    let requested = max(.zero, state.now.duration(to: deadline))
-                    state.recordedSleepDurations.append(requested)
-
-                    let count = state.recordedSleepDurations.count
-                    var readyObservers: [CheckedContinuation<Void, any Error>] = []
-                    for (observerID, observer) in state.sleepObservers where count >= observer.targetCount {
-                        state.sleepObservers.removeValue(forKey: observerID)
-                        state.activeIDs.remove(observerID)
-                        readyObservers.append(observer.continuation)
-                    }
-
-                    if state.cancelledIDs.remove(id) != nil {
-                        state.activeIDs.remove(id)
-                        return (.failure(CancellationError()), readyObservers)
-                    }
-                    if deadline <= state.now {
-                        state.activeIDs.remove(id)
-                        return (.success(()), readyObservers)
-                    }
-                    state.waiters[id] = Waiter(id: id, deadline: deadline, continuation: continuation)
-                    return (nil, readyObservers)
-                }
-
-                for observer in countObservers {
-                    observer.resume()
-                }
-
-                if let immediateResult {
-                    continuation.resume(with: immediateResult)
-                }
-            }
+            if schedule { executor?.scheduleAdvance(for: self) }
+            for observer in observers { observer.channel.continuation.finish() }
+            try Task.checkCancellation()
+            try await waiter?.wait()
         } onCancel: {
-            let continuationToCancel: CheckedContinuation<Void, any Error>? = state.withLock { state in
-                if let waiter = state.waiters.removeValue(forKey: id) {
-                    state.activeIDs.remove(id)
-                    return waiter.continuation
-                }
-                if state.activeIDs.contains(id) {
-                    state.cancelledIDs.insert(id)
-                }
+            guard let waiter else { return }
+            let removed = state.withLock { $0.timers.remove(waiter) }
+            removed?.cancel()
+        }
+    }
+
+    // One outstanding notification per clock, including while the waiter resumes.
+    func takeNextWaiter() -> TimerWaiter? {
+        state.withLock { state in
+            guard let waiter = state.timers.pop() else {
+                state.advanceScheduled = false
                 return nil
             }
-            continuationToCancel?.resume(throwing: CancellationError())
+            state.now = waiter.deadline
+            return waiter
         }
+    }
+
+    @discardableResult
+    func close() -> Int {
+        let pending = state.withLock { state in
+            state.closed = true
+            var pending: [TimerWaiter] = []
+            while let waiter = state.timers.pop() { pending.append(waiter) }
+            return pending
+        }
+        for waiter in pending { waiter.cancel() }
+        return pending.count
     }
 
     /// Advance the clock by `duration` and resume all sleepers whose deadlines are reached.
-    public func advance(by duration: Duration) {
-        precondition(duration >= .zero, "duration must be >= 0")
-
-        let readyWaiters = state.withLock { state -> [Waiter] in
-            state.now = state.now.advanced(by: duration)
-            let due = state.waiters.values
-                .filter { $0.deadline <= state.now }
-                .sorted { lhs, rhs in
-                    if lhs.deadline != rhs.deadline {
-                        return lhs.deadline < rhs.deadline
-                    }
-                    return lhs.id < rhs.id
-                }
-            for waiter in due {
-                state.waiters.removeValue(forKey: waiter.id)
-                state.activeIDs.remove(waiter.id)
-            }
-            return due
+    func advance(by duration: Duration) {
+        precondition(executor == nil, "The scheduler advances its own clock")
+        precondition(duration >= .zero)
+        let due = state.withLock { state in
+            state.advance(to: state.now.advanced(by: duration))
         }
-
-        for waiter in readyWaiters {
-            waiter.continuation.resume()
-        }
-    }
-
-    /// Jump directly to the earliest pending sleep deadline and resume all sleepers due at that instant.
-    @discardableResult
-    public func advanceToNextSleep() -> Duration? {
-        let result = state.withLock { state -> (Duration, [Waiter])? in
-            guard let earliestDeadline = state.waiters.values.map(\.deadline).min() else {
-                return nil
-            }
-            let delta = max(.zero, state.now.duration(to: earliestDeadline))
-            state.now = max(state.now, earliestDeadline)
-            let due = state.waiters.values
-                .filter { $0.deadline <= state.now }
-                .sorted { $0.id < $1.id }
-            for waiter in due {
-                state.waiters.removeValue(forKey: waiter.id)
-                state.activeIDs.remove(waiter.id)
-            }
-            return (delta, due)
-        }
-
-        guard let (delta, due) = result else {
-            return nil
-        }
-        for waiter in due {
-            waiter.continuation.resume()
-        }
-        return delta
+        for waiter in due { waiter.resume() }
     }
 
     /// Suspend until at least `count` sleep calls have been recorded on this clock,
     /// or throw `CancellationError` immediately if the waiting task is cancelled.
-    public func waitForSleepCount(_ count: Int) async throws {
+    func waitForSleepCount(_ count: Int) async throws {
+        precondition(executor == nil, "Only manual clocks record sleep counts")
         try Task.checkCancellation()
-
-        let id = state.withLock { state -> UInt64 in
-            state.allocateID()
+        let observer = SleepCountObserver(targetCount: count)
+        let pending = state.withLock { state in
+            guard state.recordedSleepDurations.count < count else { return false }
+            state.sleepObservers[observer.id] = observer
+            return true
         }
+        guard pending else { return }
 
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let immediateResult: Result<Void, any Error>? = state.withLock { state in
-                    if state.cancelledIDs.remove(id) != nil {
-                        state.activeIDs.remove(id)
-                        return .failure(CancellationError())
-                    }
-                    if state.recordedSleepDurations.count >= count {
-                        state.activeIDs.remove(id)
-                        return .success(())
-                    }
-                    state.sleepObservers[id] = SleepCountObserver(
-                        id: id,
-                        targetCount: count,
-                        continuation: continuation,
-                    )
-                    return nil
-                }
-
-                if let immediateResult {
-                    continuation.resume(with: immediateResult)
-                }
-            }
-        } onCancel: {
-            let continuationToCancel: CheckedContinuation<Void, any Error>? = state.withLock { state in
-                if let observer = state.sleepObservers.removeValue(forKey: id) {
-                    state.activeIDs.remove(id)
-                    return observer.continuation
-                }
-                if state.activeIDs.contains(id) {
-                    state.cancelledIDs.insert(id)
-                }
-                return nil
-            }
-            continuationToCancel?.resume(throwing: CancellationError())
+        for await _ in observer.channel.stream {}
+        if Task.isCancelled {
+            _ = state.withLock { $0.sleepObservers.removeValue(forKey: observer.id) }
+            throw CancellationError()
         }
     }
 }
