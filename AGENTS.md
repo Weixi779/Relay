@@ -2,7 +2,7 @@
 
 ## 项目定位
 
-`Relay` 是 Swift 6.2+ 结构化并发与所有权模型的异步执行控制原语库（`Relay` + `RelayTesting`），零外部依赖，不依赖 `Foundation`。完整愿景与阶段规划见 [TODO.md](TODO.md)。
+`Relay` 是 Swift 6.2+ 结构化并发与所有权模型的异步执行控制原语库（`Relay` + `RelayTesting`），零外部依赖，不依赖 `Foundation`。完整愿景与阶段规划见 [ROADMAP.md](ROADMAP.md)。
 
 ## 代码习惯
 
