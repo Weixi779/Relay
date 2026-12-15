@@ -87,14 +87,30 @@ struct BackoffTests {
     }
 
     @Test
-    func customCurveReceivesFullAttemptContext() {
-        let backoff = Backoff.custom { context in
-            .seconds(1 + context.attemptIndex) + context.elapsed
+    func chainedJitterUsesTheCallersGeneratorInOrder() {
+        var generator = FixedRandomNumberGenerator([.max / 3, .max / 5, .max / 7, .max / 11, 0])
+        var reference = generator
+        let plan = Backoff.constant(.seconds(8)).jitter(.equal).jitter(.full)
+
+        for index in 0..<2 {
+            let first = Double.random(in: 0.5...1, using: &reference)
+            let second = Double.random(in: 0...1, using: &reference)
+            let expected = saturatingScale(saturatingScale(.seconds(8), by: first), by: second)
+            let actual = plan.duration(at: index, using: &generator)
+            #expect(actual == expected)
+            #expect(generator.index == reference.index)
+        }
+    }
+
+    @Test
+    func customCurveReceivesIndexAndElapsed() {
+        let backoff = Backoff.custom { attempt in
+            .seconds(1 + attempt.index) + attempt.elapsed
         }
 
         #expect(backoff.duration(at: 0) == .seconds(1))
         #expect(backoff.duration(at: 2) == .seconds(3))
-        #expect(backoff.duration(for: AttemptContext(attemptIndex: 2, elapsed: .seconds(5))) == .seconds(8))
+        #expect(backoff.duration(for: Attempt(index: 2, elapsed: .seconds(5))) == .seconds(8))
     }
 
     @Test
@@ -109,7 +125,7 @@ struct BackoffTests {
 
         let mapped = Backoff
             .constant(.seconds(2))
-            .map { delay, context in delay + .seconds(context.attemptIndex) }
+            .map { delay, attempt in delay + .seconds(attempt.index) }
         #expect(mapped.duration(at: 3) == .seconds(5))
     }
 

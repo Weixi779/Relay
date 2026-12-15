@@ -69,11 +69,11 @@ public func withHedging<R: Sendable, C: Clock<Duration>>(
 
         func scheduleNextHedgeIfNeeded(in group: inout TaskGroup<HedgeEvent<R>>) {
             while startedAttempts < maxAttempts, !Task.isCancelled {
-                let context = AttemptContext(
-                    attemptIndex: startedAttempts - 1,
+                let attempt = Attempt(
+                    index: startedAttempts - 1,
                     elapsed: start.duration(to: clock.now),
                 )
-                let wait = delay.duration(for: context)
+                let wait = delay.duration(for: attempt)
                 if wait == .zero {
                     guard launchAttempt(in: &group) else { return }
                     continue

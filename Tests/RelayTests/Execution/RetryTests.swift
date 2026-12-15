@@ -52,6 +52,33 @@ private struct AutoAdvancingRetryClock: Clock {
 @Suite
 struct RetryTests {
     @Test
+    func decisionReceivesTheFailedAttemptBeforeBackoff() async throws {
+        let clock = AutoAdvancingRetryClock()
+        var failures: [Attempt] = []
+        let value = try await withRetry(clock: clock, decision: { _, attempt in
+            failures.append(attempt)
+            return .retry(after: .seconds(2))
+        }) {
+            guard failures.count == 2 else { throw SampleError.transient }
+            return 42
+        }
+
+        #expect(value == 42)
+        #expect(failures == [Attempt(index: 0), Attempt(index: 1, elapsed: .seconds(2))])
+    }
+
+    @Test
+    func elapsedBudgetAllowsAnInProgressAttemptToSucceed() async throws {
+        let clock = TestClock()
+        let value = try await withRetry(elapsed: .max(.seconds(1)), clock: clock) {
+            clock.advance(by: .seconds(3))
+            return 42
+        }
+
+        #expect(value == 42)
+    }
+
+    @Test
     func retriesSucceedWithinAttemptLimit() async throws {
         var attempts = 0
         let result = try await withRetry(attempts: .max(3)) {

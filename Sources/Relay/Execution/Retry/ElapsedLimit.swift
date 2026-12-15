@@ -6,7 +6,7 @@
 //  Copyright © 2026 Relay. All rights reserved.
 //
 
-/// Limit for total elapsed time across a retry or polling session.
+/// Time budget for starting further attempts. Use `withTimeout` to cancel in-flight work.
 public enum ElapsedLimit: Equatable, Hashable, Sendable {
     /// Allow at most the given elapsed duration. Must be non-negative.
     case max(Duration)

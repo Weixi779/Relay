@@ -11,10 +11,12 @@
 /// Each modifier returns a new `Backoff` by pure function composition, so evaluation follows
 /// the exact order in which combinators are chained.
 public struct Backoff: Sendable {
-    private let evaluate: @Sendable (AttemptContext, inout any RandomNumberGenerator) -> Duration
+    private typealias Random = (ClosedRange<Double>) -> Double
+
+    private let evaluate: @Sendable (Attempt, Random) -> Duration
 
     private init(
-        _ evaluate: @escaping @Sendable (AttemptContext, inout any RandomNumberGenerator) -> Duration,
+        _ evaluate: @escaping @Sendable (Attempt, Random) -> Duration,
     ) {
         self.evaluate = evaluate
     }
@@ -34,8 +36,8 @@ public struct Backoff: Sendable {
     public static func linear(step: Duration, offset: Duration = .zero) -> Backoff {
         preconditionNonNegative(step, name: "linear step")
         preconditionNonNegative(offset, name: "linear offset")
-        return Backoff { context, _ in
-            let scaled = saturatingScale(step, by: Double(context.attemptIndex))
+        return Backoff { attempt, _ in
+            let scaled = saturatingScale(step, by: Double(attempt.index))
             return saturatingAdd(scaled, offset)
         }
     }
@@ -44,18 +46,18 @@ public struct Backoff: Sendable {
     public static func exponential(initial: Duration, multiplier: Double = 2.0) -> Backoff {
         preconditionNonNegative(initial, name: "exponential initial")
         preconditionPositiveFinite(multiplier, name: "exponential multiplier")
-        return Backoff { context, _ in
-            let scale = binaryPower(multiplier, context.attemptIndex)
+        return Backoff { attempt, _ in
+            let scale = binaryPower(multiplier, attempt.index)
             return saturatingScale(initial, by: scale)
         }
     }
 
-    /// Custom delay function receiving the full `AttemptContext`.
+    /// Custom delay function receiving the full `Attempt`.
     public static func custom(
-        _ compute: @escaping @Sendable (AttemptContext) -> Duration,
+        _ compute: @escaping @Sendable (Attempt) -> Duration,
     ) -> Backoff {
-        Backoff { context, _ in
-            Swift.max(.zero, compute(context))
+        Backoff { attempt, _ in
+            Swift.max(.zero, compute(attempt))
         }
     }
 
@@ -63,8 +65,8 @@ public struct Backoff: Sendable {
     public func min(_ lowerBound: Duration) -> Backoff {
         preconditionNonNegative(lowerBound, name: "min duration")
         let evaluate = self.evaluate
-        return Backoff { context, rng in
-            Swift.max(evaluate(context, &rng), lowerBound)
+        return Backoff { attempt, random in
+            Swift.max(evaluate(attempt, random), lowerBound)
         }
     }
 
@@ -72,8 +74,8 @@ public struct Backoff: Sendable {
     public func max(_ upperBound: Duration) -> Backoff {
         preconditionNonNegative(upperBound, name: "max duration")
         let evaluate = self.evaluate
-        return Backoff { context, rng in
-            Swift.min(evaluate(context, &rng), upperBound)
+        return Backoff { attempt, random in
+            Swift.min(evaluate(attempt, random), upperBound)
         }
     }
 
@@ -81,8 +83,8 @@ public struct Backoff: Sendable {
     public func clamped(to range: ClosedRange<Duration>) -> Backoff {
         preconditionNonNegative(range.lowerBound, name: "clamp lowerBound")
         let evaluate = self.evaluate
-        return Backoff { context, rng in
-            let delay = evaluate(context, &rng)
+        return Backoff { attempt, random in
+            let delay = evaluate(attempt, random)
             return Swift.min(Swift.max(delay, range.lowerBound), range.upperBound)
         }
     }
@@ -91,39 +93,36 @@ public struct Backoff: Sendable {
     public func jitter(_ strategy: Jitter) -> Backoff {
         strategy.validate()
         let evaluate = self.evaluate
-        return Backoff { context, rng in
-            let delay = evaluate(context, &rng)
-            return strategy.apply(to: delay, using: &rng)
+        return Backoff { attempt, random in
+            let delay = evaluate(attempt, random)
+            return strategy.apply(to: delay, using: random)
         }
     }
 
     /// Transform computed delays with a custom pure function.
     public func map(
-        _ transform: @escaping @Sendable (Duration, AttemptContext) -> Duration,
+        _ transform: @escaping @Sendable (Duration, Attempt) -> Duration,
     ) -> Backoff {
         let evaluate = self.evaluate
-        return Backoff { context, rng in
-            Swift.max(.zero, transform(evaluate(context, &rng), context))
+        return Backoff { attempt, random in
+            Swift.max(.zero, transform(evaluate(attempt, random), attempt))
         }
     }
 
-    /// Compute the non-negative delay for the given attempt context.
+    /// Compute the non-negative delay for the given attempt.
     public func duration<Generator: RandomNumberGenerator>(
-        for context: AttemptContext,
+        for attempt: Attempt,
         using randomNumberGenerator: inout Generator,
     ) -> Duration {
-        var boxed: any RandomNumberGenerator = randomNumberGenerator
-        let result = evaluate(context, &boxed)
-        if let updated = boxed as? Generator {
-            randomNumberGenerator = updated
+        evaluate(attempt) { range in
+            Double.random(in: range, using: &randomNumberGenerator)
         }
-        return Swift.max(.zero, result)
     }
 
-    /// Convenience overload computing the delay for a context using the system RNG.
-    public func duration(for context: AttemptContext) -> Duration {
+    /// Convenience overload computing the delay for an attempt using the system RNG.
+    public func duration(for attempt: Attempt) -> Duration {
         var randomNumberGenerator = SystemRandomNumberGenerator()
-        return duration(for: context, using: &randomNumberGenerator)
+        return duration(for: attempt, using: &randomNumberGenerator)
     }
 
     /// Convenience overload computing the delay for a zero-based attempt index.
@@ -131,7 +130,7 @@ public struct Backoff: Sendable {
         at attempt: Int,
         using randomNumberGenerator: inout Generator,
     ) -> Duration {
-        duration(for: AttemptContext(attemptIndex: attempt), using: &randomNumberGenerator)
+        duration(for: Attempt(index: attempt), using: &randomNumberGenerator)
     }
 
     /// Convenience overload computing the delay for a zero-based attempt index using the system RNG.

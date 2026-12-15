@@ -29,7 +29,7 @@ extension Backoff.Jitter {
 
     func apply(
         to duration: Duration,
-        using randomNumberGenerator: inout any RandomNumberGenerator,
+        using random: (ClosedRange<Double>) -> Double,
     ) -> Duration {
         switch self {
         case .none:
@@ -37,13 +37,13 @@ extension Backoff.Jitter {
         case .proportional(let percent):
             let low = Swift.max(0.0, 1.0 - percent)
             let high = 1.0 + percent
-            let factor = Double.random(in: low...high, using: &randomNumberGenerator)
+            let factor = random(low...high)
             return saturatingScale(duration, by: factor)
         case .full:
-            let factor = Double.random(in: 0.0...1.0, using: &randomNumberGenerator)
+            let factor = random(0.0...1.0)
             return saturatingScale(duration, by: factor)
         case .equal:
-            let factor = Double.random(in: 0.5...1.0, using: &randomNumberGenerator)
+            let factor = random(0.5...1.0)
             return saturatingScale(duration, by: factor)
         }
     }

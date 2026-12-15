@@ -69,10 +69,10 @@ public struct RetryExhaustedError: Error, Equatable, Hashable, Sendable {
 ///
 /// - Parameters:
 ///   - attempts: Maximum number of total attempts, including the initial attempt.
-///   - elapsed: Maximum total elapsed duration across the session.
+///   - elapsed: Budget for starting further attempts. An in-progress attempt can succeed after this budget expires.
 ///   - backoff: Default backoff plan used when `operation` returns `.retry` without an override.
 ///   - clock: Clock used to measure elapsed time and sleep between attempts.
-///   - decision: Async error policy mapping `(any Error, AttemptContext)` to `RetryDecision`.
+///   - decision: Async error policy. While time remains it can run even on the last allowed attempt.
 ///   - operation: Async operation returning `.done(value)` to finish or `.retry` to continue.
 /// - Returns: The final value extracted from `.done(value)`.
 /// - Throws: `CancellationError` if cancelled, `RetryExhaustedError` when limits are reached after
@@ -82,7 +82,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
     clock: C = ContinuousClock(),
-    decision: (any Error, AttemptContext) async -> RetryDecision,
+    decision: (any Error, Attempt) async -> RetryDecision,
     operation: () async throws -> RetryResult<R>,
 ) async throws -> R {
     attempts.validate()
@@ -108,7 +108,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
         try Task.checkCancellation()
 
         let nextBackoff: Backoff
-        let delayContext: AttemptContext
+        let attempt: Attempt
         let underlyingError: (any Error)?
 
         switch attemptResult {
@@ -117,8 +117,8 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 
         case .success(.retry(let overrideBackoff)):
             nextBackoff = overrideBackoff ?? backoff
-            delayContext = AttemptContext(
-                attemptIndex: attemptIndex,
+            attempt = Attempt(
+                index: attemptIndex,
                 elapsed: start.duration(to: clock.now),
             )
             underlyingError = nil
@@ -129,12 +129,12 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
                 throw error
             }
 
-            let context = AttemptContext(
-                attemptIndex: attemptIndex,
+            attempt = Attempt(
+                index: attemptIndex,
                 elapsed: currentElapsed,
             )
 
-            let decisionResult = await decision(error, context)
+            let decisionResult = await decision(error, attempt)
             try Task.checkCancellation()
 
             switch decisionResult {
@@ -142,7 +142,6 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
                 throw error
             case .retry(let errorBackoff):
                 nextBackoff = errorBackoff
-                delayContext = context
                 underlyingError = error
             }
         }
@@ -164,7 +163,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
             )
         }
 
-        let delay = nextBackoff.duration(for: delayContext)
+        let delay = nextBackoff.duration(for: attempt)
         try Task.checkCancellation()
 
         let sleepStart = clock.now
@@ -201,7 +200,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
     clock: C = ContinuousClock(),
-    shouldRetry: (any Error, AttemptContext) async -> Bool = { _, _ in true },
+    shouldRetry: (any Error, Attempt) async -> Bool = { _, _ in true },
     operation: () async throws -> RetryResult<R>,
 ) async throws -> R {
     try await withRetry(
@@ -209,8 +208,8 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
         elapsed: elapsed,
         backoff: backoff,
         clock: clock,
-        decision: { error, context in
-            await shouldRetry(error, context) ? .retry(backoff: backoff) : .stop
+        decision: { error, attempt in
+            await shouldRetry(error, attempt) ? .retry(backoff: backoff) : .stop
         },
         operation: operation,
     )
@@ -221,7 +220,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
     clock: C = ContinuousClock(),
-    decision: (any Error, AttemptContext) async -> RetryDecision,
+    decision: (any Error, Attempt) async -> RetryDecision,
     operation: () async throws -> R,
 ) async throws -> R {
     try await withRetry(
@@ -240,15 +239,15 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
     clock: C = ContinuousClock(),
-    shouldRetry: (any Error, AttemptContext) async -> Bool = { _, _ in true },
+    shouldRetry: (any Error, Attempt) async -> Bool = { _, _ in true },
     operation: () async throws -> R,
 ) async throws -> R {
     try await withRetry(
         attempts: attempts,
         elapsed: elapsed,
         clock: clock,
-        decision: { error, context in
-            await shouldRetry(error, context) ? .retry(backoff: backoff) : .stop
+        decision: { error, attempt in
+            await shouldRetry(error, attempt) ? .retry(backoff: backoff) : .stop
         },
         operation: operation,
     )
