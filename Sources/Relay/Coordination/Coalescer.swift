@@ -8,18 +8,18 @@
 
 import Synchronization
 
-/// Shares one in-flight operation across callers of the same instance.
+/// Shares one in-flight operation across callers.
 ///
-/// The first caller supplies the operation. Callers that join before completion
-/// share its value or error. The next call after completion starts fresh.
-public final class Coalescer<Value: Sendable>: Sendable {
-    private typealias Consumer = CheckedContinuation<Value, any Error>
-    private let state = Mutex(State())
+/// Copies share the same work. Each new coalescer starts independently.
+/// Use `KeyedCoalescer` to share work separately for each key.
+public struct Coalescer<Value: Sendable>: Sendable {
+    private let core = Core<Single<Value>>()
 
     public init() {}
 
     /// Runs the first caller's operation in a separate task, preserving the
-    /// closure's actor isolation. Other callers' operations are never invoked.
+    /// closure's actor isolation. Callers that join before completion share
+    /// its value or error. The next call after completion starts fresh.
     ///
     /// Cancellation withdraws only this caller. The operation keeps running
     /// even if everyone leaves. If completion takes the caller first, the
@@ -30,38 +30,134 @@ public final class Coalescer<Value: Sendable>: Sendable {
     public nonisolated(nonsending) func run(
         @_inheritActorContext _ operation: sending @escaping @isolated(any) () async throws -> Value,
     ) async throws -> Value {
+        try await core.run(for: (), operation)
+    }
+}
+
+/// Shares one in-flight operation per key. Different keys can run concurrently.
+///
+/// Copies share all in-flight operations. Each new coalescer starts independently.
+public struct KeyedCoalescer<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+    private let core = Core<Keyed<Key, Value>>()
+
+    public init() {}
+
+    /// Runs the first caller's operation for `key` in a separate task, preserving
+    /// the closure's actor isolation. Overlapping callers for that key share
+    /// its value or error. Completion removes the key before resuming callers.
+    ///
+    /// Cancellation withdraws only this caller. A new caller can join the
+    /// operation even if everyone else has left. Once completion takes the
+    /// caller, cancellation cannot replace its result.
+    ///
+    /// Awaiting another call for the same key from its own operation deadlocks.
+    public nonisolated(nonsending) func run(
+        for key: Key,
+        @_inheritActorContext _ operation: sending @escaping @isolated(any) () async throws -> Value,
+    ) async throws -> Value {
+        try await core.run(for: key, operation)
+    }
+}
+
+private typealias Consumers<Value: Sendable> = [UInt64: CheckedContinuation<Value, any Error>]
+
+private protocol Storage: Sendable {
+    associatedtype Key: Sendable
+    associatedtype Value: Sendable
+
+    init()
+
+    // nil means idle. An empty dictionary still accepts joins.
+    mutating func withConsumers<R>(
+        for key: Key,
+        _ body: (inout Consumers<Value>?) throws -> R,
+    ) rethrows -> R
+}
+
+private struct Single<Value: Sendable>: Storage {
+    private var group: Consumers<Value>?
+
+    mutating func withConsumers<R>(
+        for _: Void,
+        _ body: (inout Consumers<Value>?) throws -> R,
+    ) rethrows -> R {
+        try body(&group)
+    }
+}
+
+private struct Keyed<Key: Hashable & Sendable, Value: Sendable>: Storage {
+    private var groups: [Key: Consumers<Value>] = [:]
+
+    mutating func withConsumers<R>(
+        for key: Key,
+        _ body: (inout Consumers<Value>?) throws -> R,
+    ) rethrows -> R {
+        try body(&groups[key])
+    }
+}
+
+private final class Core<S: Storage>: Sendable {
+    typealias Key = S.Key
+    typealias Value = S.Value
+
+    private let state = Mutex(State())
+
+    nonisolated(nonsending) func run(
+        for key: Key,
+        _ operation: sending @escaping @isolated(any) () async throws -> Value,
+    ) async throws -> Value {
         var pending = Disconnected(Optional(operation))
         let id = state.withLock { $0.allocateID() }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { consumer in
                 do {
-                    let first = try state.withLock { try $0.join(consumer, id: id) }
+                    let first = try join(consumer, id: id, for: key)
                     if first, let work = pending.exchange(nil) {
-                        start(work)
+                        start(work, for: key)
                     }
                 } catch {
                     consumer.resume(throwing: error)
                 }
             }
         } onCancel: {
-            let removed = state.withLock { $0.consumers?.removeValue(forKey: id) }
+            let removed = withConsumers(for: key) { $0?.removeValue(forKey: id) }
             removed?.resume(throwing: CancellationError())
         }
     }
 
-    private func start(_ operation: sending @escaping @isolated(any) () async throws -> Value) {
+    private func withConsumers<R: Sendable>(
+        for key: Key,
+        _ body: (inout Consumers<Value>?) throws -> R,
+    ) rethrows -> R {
+        try state.withLock { try $0.storage.withConsumers(for: key, body) }
+    }
+
+    private func join(_ consumer: CheckedContinuation<Value, any Error>, id: UInt64, for key: Key) throws -> Bool {
+        try withConsumers(for: key) { group in
+            // Cancellation may have run before the continuation was registered.
+            try Task.checkCancellation()
+            if group == nil {
+                group = [id: consumer]
+                return true
+            }
+            group?[id] = consumer
+            return false
+        }
+    }
+
+    private func start(_ operation: sending @escaping @isolated(any) () async throws -> Value, for key: Key) {
         Task {
             do {
-                finish(.success(try await operation()))
+                finish(.success(try await operation()), for: key)
             } catch {
-                finish(.failure(error))
+                finish(.failure(error), for: key)
             }
         }
     }
 
-    private func finish(_ result: Result<Value, any Error>) {
-        let recipients = state.withLock { $0.consumers.take() }
+    private func finish(_ result: Result<Value, any Error>, for key: Key) {
+        let recipients = withConsumers(for: key) { $0.take() }
         guard let recipients else { return }
         for consumer in recipients.values {
             consumer.resume(with: result)
@@ -69,26 +165,14 @@ public final class Coalescer<Value: Sendable>: Sendable {
     }
 
     private struct State {
+        var storage = S()
+
         // IDs span runs so a late cancellation cannot withdraw a new caller.
         private var nextID: UInt64 = 0
-
-        // nil means idle. An empty dictionary still accepts joins.
-        var consumers: [UInt64: Consumer]?
 
         mutating func allocateID() -> UInt64 {
             defer { nextID += 1 }
             return nextID
-        }
-
-        mutating func join(_ consumer: Consumer, id: UInt64) throws -> Bool {
-            // Cancellation may have run before the continuation was registered.
-            try Task.checkCancellation()
-            if consumers == nil {
-                consumers = [id: consumer]
-                return true
-            }
-            consumers?[id] = consumer
-            return false
         }
     }
 }

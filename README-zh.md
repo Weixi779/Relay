@@ -123,7 +123,20 @@ let token = try await refreshes.run {
 
 取消只让当前调用方退出等待。即使所有人都已退出，刷新仍会继续，后来的调用方仍能加入。结果一旦分配给调用方，随后发生的取消就不会改变它。
 
-下载图片时，按图片标识分别持有合并器，在 `run` 内调用 `downloads.withPermit`，这样同一张图片的所有请求只占一个下载名额。
+下载图片时，用 `KeyedCoalescer` 按图片标识合并请求。由业务决定哪些请求可以共享结果，给它们相同的 key。在 `run` 内申请名额，同一张图片的所有请求只占一个下载名额。
+
+```swift
+let images = KeyedCoalescer<ImageID, Data>()
+let downloads = ConcurrencyLimiter(limit: 4)
+
+let data = try await images.run(for: imageID) {
+    try await downloads.withPermit {
+        try await client.download(url)
+    }
+}
+```
+
+不同 key 可以并发执行。操作完成时移除对应的 key，下次调用会重新执行。两个合并器都是结构体，复制后仍共享进行中的工作，重新初始化才会得到独立的合并器。
 
 ## 测试
 

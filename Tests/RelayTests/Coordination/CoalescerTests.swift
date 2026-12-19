@@ -16,8 +16,9 @@ struct CoalescerTests {
 
     @Test
     @MainActor
-    func overlappingRefreshesShareOneResultWithoutCaching() async throws {
+    func copiesShareAnInFlightRefreshButNewCoalescersAreIndependent() async throws {
         let refreshes = Coalescer<String>()
+        let copy = refreshes
         let started = AsyncStream<Never>.makeStream()
         let release = AsyncStream<Never>.makeStream()
         let first = Task {
@@ -28,7 +29,9 @@ struct CoalescerTests {
             }
         }
         for await _ in started.stream {}
-        let second = await join(refreshes)
+        let second = await join(copy)
+        let independent = try await Coalescer<String>().run { "another account" }
+        #expect(independent == "another account")
         release.continuation.finish()
 
         #expect(try await first.value == "token")
@@ -101,8 +104,41 @@ struct CoalescerTests {
 
     @Test
     @MainActor
+    func keyedCopyCanRejoinAnEmptyGroupAndRetryAfterFailure() async throws {
+        let group = KeyedCoalescer<String, Int>()
+        let copy = group
+        let started = AsyncStream<Never>.makeStream()
+        let release = AsyncStream<Never>.makeStream()
+        let first = Task {
+            try await group.run(for: "A") {
+                started.continuation.finish()
+                for await _ in release.stream {}
+                try Task.checkCancellation()
+                throw Failure.expected
+            }
+        }
+        for await _ in started.stream {}
+        first.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+
+        let entered = AsyncStream<Never>.makeStream()
+        let next = Task {
+            entered.continuation.finish()
+            return try await copy.run(for: "A") { throw Failure.unexpectedStart }
+        }
+        for await _ in entered.stream {}
+        let independent = try await KeyedCoalescer<String, Int>().run(for: "A") { 1 }
+        #expect(independent == 1)
+        release.continuation.finish()
+
+        await #expect(throws: Failure.expected) { try await next.value }
+        #expect(try await group.run(for: "A") { 2 } == 2)
+    }
+
+    @Test
+    @MainActor
     func coalescingByImageBeforeLimitingUsesOnePermitPerDownload() async throws {
-        let downloads = [Coalescer<Int>(), Coalescer<Int>()]
+        let downloads = KeyedCoalescer<Int, Int>()
         let limiter = ConcurrencyLimiter(limit: 2)
         let started = AsyncStream<Never>.makeStream()
         let release = AsyncStream<Never>.makeStream()
@@ -113,7 +149,7 @@ struct CoalescerTests {
             let entered = AsyncStream<Never>.makeStream()
             let task = Task {
                 entered.continuation.finish()
-                return try await downloads[image].run {
+                return try await downloads.run(for: image) {
                     try await limiter.withPermit {
                         starts.append(image)
                         if image == 0 {
@@ -140,6 +176,7 @@ struct CoalescerTests {
             #expect(try await viewer.value == 0)
         }
         #expect(starts == [0, 1])
+        #expect(try await downloads.run(for: 0) { 42 } == 42)
     }
 
     @Test

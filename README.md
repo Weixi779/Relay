@@ -123,7 +123,20 @@ let token = try await refreshes.run {
 
 Cancelling a caller withdraws it from the wait. The refresh keeps running even if everyone leaves, so a new caller can still join it. Once the result has been assigned to a caller, cancellation cannot replace it.
 
-For images, keep one coalescer per image identifier and call `downloads.withPermit` inside `run`. All callers waiting for the same image share one download permit.
+Use `KeyedCoalescer` to share downloads by image ID. Choose a key that identifies requests that can share the same result. Acquire the permit inside `run` so callers waiting for the same image share one permit.
+
+```swift
+let images = KeyedCoalescer<ImageID, Data>()
+let downloads = ConcurrencyLimiter(limit: 4)
+
+let data = try await images.run(for: imageID) {
+    try await downloads.withPermit {
+        try await client.download(url)
+    }
+}
+```
+
+Different keys can run concurrently. Completion removes the key, so a later call starts fresh. Both coalescers are structs. Copies share in-flight work, and each new initialization creates an independent coalescer.
 
 ## Testing
 

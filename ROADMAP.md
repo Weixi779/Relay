@@ -17,7 +17,7 @@ Swift 负责并发执行。Relay 提供可独立使用、按需组合的异步�
 | 目录 | 问题 | 进度 |
 | --- | --- | --- |
 | [Execution](Sources/Relay/Execution) | 一次调用怎样重试、竞速或超时？ | Phase 1、2 已完成 |
-| [Coordination](#coordination) | 多个调用同时到来时，哪些需要等待、合并或跳过？ | 已实现 `ConcurrencyLimiter`、`Coalescer` |
+| [Coordination](#coordination) | 多个调用同时到来时，哪些需要等待、合并或跳过？ | 已实现 `ConcurrencyLimiter`、`Coalescer`、`KeyedCoalescer` |
 
 ## Phase 1：执行与重试
 
@@ -188,13 +188,14 @@ func retriesRunInVirtualTime() async throws {
 - [x] 等待者取消时移出队列或转交已预留的名额。运行中的操作收到取消请求后仍占用名额直到退出。
 - [x] 按登记顺序预留名额。多个名额同时归还时，任务实际恢复的顺序由调度器决定。
 
-### 2. Coalescer · 合并重复调用
+### 2. Coalescer 与 KeyedCoalescer · 合并重复调用
 
 两个视图同时请求同一张图片，只下载一次，双方共享这次执行的成功或失败。合并只发生在调用重叠期间，结果缓存由业务决定。
 
 [实现](Sources/Relay/Coordination/Coalescer.swift) · [测试](Tests/RelayTests/Coordination/CoalescerTests.swift)
 
-- [x] 由业务决定哪些调用共享实例。一个账号共用一次凭证刷新，不同图片标识各自的合并器可以独立执行。
+- [x] 同一账号通过 `Coalescer` 共享一次凭证刷新。`KeyedCoalescer` 按图片标识合并下载，不同标识可以独立执行。
+- [x] 两个合并器均为结构体。副本共享内部状态，重新初始化的合并器彼此独立。
 - [x] 取消只撤回当前调用方。即使所有调用方都已离开，新调用仍能加入尚未完成的操作。
 - [x] 与 `ConcurrencyLimiter` 组合时先合并、再申请名额。四个视图请求同一张图只占一个名额，另一张图仍能开始下载。
 
