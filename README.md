@@ -94,12 +94,12 @@ func hedge<Value: Sendable>(
 
 ## Concurrency limits
 
-Share one limiter across callers to run up to four downloads at a time. Each operation runs in its caller's isolation domain.
+Copies of the same limiter share the four download permits. Creating a new limiter gives it an independent pool. Each operation runs in its caller's isolation domain.
 
 ```swift
 let downloads = ConcurrencyLimiter(limit: 4)
 
-nonisolated(nonsending) func download<Value>(
+nonisolated(nonsending) func download<Value: ~Copyable>(
     _ fetch: () async throws -> Value
 ) async throws -> Value {
     try await downloads.withPermit(fetch)

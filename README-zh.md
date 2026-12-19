@@ -94,12 +94,12 @@ func hedge<Value: Sendable>(
 
 ## 限制并发数
 
-多个调用方共享同一个实例，最多同时下载四张图片。每次下载都在调用方的隔离域内执行。
+同一个限流器的副本共享四个下载名额。重新初始化的限流器有自己独立的名额。每次下载都在调用方的隔离域内执行。
 
 ```swift
 let downloads = ConcurrencyLimiter(limit: 4)
 
-nonisolated(nonsending) func download<Value>(
+nonisolated(nonsending) func download<Value: ~Copyable>(
     _ fetch: () async throws -> Value
 ) async throws -> Value {
     try await downloads.withPermit(fetch)

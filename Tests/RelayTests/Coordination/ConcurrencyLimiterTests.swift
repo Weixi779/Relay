@@ -15,6 +15,33 @@ import RelayTesting
 struct ConcurrencyLimiterTests {
     private enum Failure: Error { case expected }
     private final class Box { var value = 0 }
+    private struct Token: ~Copyable { let value: Int }
+
+    @Test
+    func copiesSharePermitsAndNewLimitersAreIndependent() async throws {
+        let limiter = ConcurrencyLimiter(limit: 1)
+        let copy = limiter
+        let independent = ConcurrencyLimiter(limit: 1)
+        let starts = Mutex<[Duration]>([])
+        try await withTestScheduler { scheduler in
+            for handle in [limiter, copy, independent] {
+                scheduler.addTask { clock in
+                    try await handle.withPermit {
+                        starts.withLock { $0.append(clock.now.offset) }
+                        try await clock.sleep(for: .seconds(1))
+                    }
+                }
+            }
+        }
+        #expect(starts.withLock { $0 } == [.zero, .zero, .seconds(1)])
+    }
+
+    @Test
+    func returnsNoncopyableResult() async throws {
+        let limiter = ConcurrencyLimiter(limit: 1)
+        let token = try await limiter.withPermit { Token(value: 42) }
+        #expect(token.value == 42)
+    }
 
     @Test(arguments: [1, 2, 4])
     func sharedLimitBoundsOverlappingOperations(limit: Int) async throws {
@@ -162,6 +189,77 @@ struct ConcurrencyLimiterTests {
         gate.continuation.finish()
         await #expect(throws: CancellationError.self) { try await owner.value }
         #expect(try await successor.value)
+    }
+
+    @Test(arguments: [1, 4])
+    func concurrentCancellationPreservesCapacity(limit: Int) async throws {
+        let limiter = ConcurrencyLimiter(limit: limit)
+        let active = Mutex(0)
+
+        // Race cancellation against release, then fill the same pool again.
+        for cancel in [true, false] {
+            let full = AsyncStream<Never>.makeStream()
+            let release = AsyncStream<Never>.makeStream()
+            let gate = Task { for await _ in release.stream {} }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for _ in 0..<32 {
+                    group.addTask {
+                        do {
+                            try await limiter.withPermit {
+                                let count = active.withLock {
+                                    $0 += 1
+                                    return $0
+                                }
+                                defer { active.withLock { $0 -= 1 } }
+                                #expect(count <= limit)
+                                if count == limit { full.continuation.finish() }
+                                await gate.value
+                                try Task.checkCancellation()
+                            }
+                        } catch is CancellationError where cancel {}
+                    }
+                }
+                for await _ in full.stream {}
+                release.continuation.finish()
+                if cancel { group.cancelAll() }
+                try await group.waitForAll()
+            }
+            #expect(active.withLock { $0 } == 0)
+        }
+    }
+
+    @Test
+    func timeoutWhileQueuedWithdrawsTheWaiter() async throws {
+        let limiter = ConcurrencyLimiter(limit: 1)
+        try await withTestClock { clock in
+            try await limiter.withPermit {
+                await #expect(throws: TimeoutError(duration: .seconds(1))) {
+                    try await withTimeout(after: .seconds(1), clock: clock) {
+                        try await limiter.withPermit { _ = Issue.record("Timed-out waiter ran") }
+                    }
+                }
+                #expect(clock.now.offset == .seconds(1))
+            }
+            let result = try await limiter.withPermit { 42 }
+            #expect(result == 42)
+        }
+    }
+
+    @Test
+    func timeoutInsideOperationReturnsThePermit() async throws {
+        let limiter = ConcurrencyLimiter(limit: 1)
+        try await withTestClock { clock in
+            await #expect(throws: TimeoutError(duration: .seconds(1))) {
+                try await limiter.withPermit {
+                    try await withTimeout(after: .seconds(1), clock: clock) {
+                        try await clock.sleep(for: .seconds(10))
+                    }
+                }
+            }
+            let result = try await limiter.withPermit { 42 }
+            #expect(result == 42)
+            #expect(clock.now.offset == .seconds(1))
+        }
     }
 
     @Test

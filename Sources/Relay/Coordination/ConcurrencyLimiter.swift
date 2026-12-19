@@ -8,19 +8,21 @@
 
 import Synchronization
 
-/// Limits concurrent operations across all callers sharing this instance.
+/// Limits the number of overlapping operations.
+///
+/// Copies share the same permits. Each new limiter has its own pool.
 ///
 /// Permits are reserved in registration order. Tasks can resume in a different
 /// order. A cancelled waiter passes its reservation to the next waiter.
-public final class ConcurrencyLimiter: Sendable {
-    private let state: Mutex<State>
+public struct ConcurrencyLimiter: Sendable {
+    private let storage: Storage
 
     /// Creates a limiter that admits up to `limit` overlapping operations.
     ///
     /// - Precondition: `limit` must be positive.
     public init(limit: Int) {
         precondition(limit > 0, "limit must be positive")
-        state = Mutex(State(available: limit))
+        storage = Storage(limit: limit)
     }
 
     /// Waits for a permit and runs `operation` in the caller's isolation domain.
@@ -31,11 +33,11 @@ public final class ConcurrencyLimiter: Sendable {
     ///
     /// Nested calls to the same limiter can deadlock if every permit holder
     /// waits for another permit. With a limit of one, a single nested call suffices.
-    public nonisolated(nonsending) func withPermit<Value>(
+    public nonisolated(nonsending) func withPermit<Value: ~Copyable>(
         _ operation: () async throws -> Value,
     ) async throws -> Value {
         try Task.checkCancellation()
-        if let index = state.withLock({ $0.acquireOrAllocate() }) {
+        if let index = storage.state.withLock({ $0.acquireOrAllocate() }) {
             try await waitForPermit(index)
         }
         defer { release() }
@@ -47,24 +49,34 @@ public final class ConcurrencyLimiter: Sendable {
     private nonisolated(nonsending) func waitForPermit(_ index: Int) async throws {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let queued = state.withLock { $0.enqueueIfNeeded(index, continuation) }
+                let queued = storage.state.withLock { $0.enqueueIfNeeded(index, continuation) }
                 if !queued { continuation.resume() }
             }
         } onCancel: {
-            let waiter = state.withLock { $0.withdraw(index) }
+            let waiter = storage.state.withLock { $0.withdraw(index) }
             waiter?.resume()
         }
 
         // Only this caller recycles the slot, after onCancel can no longer use its index.
-        try state.withLock { try $0.claim(index) }
+        try storage.state.withLock { try $0.claim(index) }
     }
 
     private func release() {
-        let waiter = state.withLock { $0.release() }
+        let waiter = storage.state.withLock { $0.release() }
         waiter?.resume()
     }
 
-    // Keep the optional return from release() reference-sized on the fast path.
+    private final class Storage: Sendable {
+        let state: Mutex<State>
+
+        init(limit: Int) {
+            state = Mutex(State(available: limit))
+        }
+    }
+
+    // CheckedContinuation has a resilient layout on Apple platforms. A reference
+    // keeps Node fixed-layout and avoids an indirect return from State.release()
+    // even when the uncontended path returns nil.
     final class Waiter: Sendable {
         private let continuation: CheckedContinuation<Void, Never>
 
@@ -136,16 +148,16 @@ public final class ConcurrencyLimiter: Sendable {
         // Reserve under the lock before waking the task. A new caller must
         // not take the permit while the selected waiter is still suspended.
         mutating func release() -> Waiter? {
-            guard let head else {
+            guard let index = head else {
                 available += 1
                 return nil
             }
 
-            guard case let .waiting(waiter) = nodes[head]!.phase else {
+            guard case let .waiting(waiter) = nodes[index]!.phase else {
                 preconditionFailure("Only waiting nodes belong in the FIFO")
             }
-            unlink(at: head)
-            nodes[head] = Node(phase: .reserved)
+            unlink(at: index)
+            nodes[index] = Node(phase: .reserved)
             return waiter
         }
 
