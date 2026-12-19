@@ -35,6 +35,51 @@ struct TestClockTests {
     }
 
     @Test
+    func expiredSleepRecordsOnceWithoutRegisteringATimer() async throws {
+        let clock = TestClock()
+        let deadline = clock.now
+        clock.advance(by: .seconds(1))
+
+        try await clock.sleep(until: deadline)
+        try await clock.sleep(until: clock.now)
+        #expect(clock.sleepDurations == [.zero, .zero])
+        #expect(clock.pendingSleepCount == 0)
+
+        #expect(clock.close() == 0)
+        await #expect(throws: CancellationError.self) {
+            try await clock.sleep(until: deadline)
+        }
+        #expect(clock.sleepDurations.count == 2)
+    }
+
+    @Test
+    func cancellationAfterRemovalIsObservedWhenTheSleeperResumes() async throws {
+        let clock = TestClock()
+        let sleeper = Task { try await clock.sleep(for: .seconds(1)) }
+        try await clock.waitForSleepCount(1)
+
+        // Stop between the executor's removal of the timer and its resume call.
+        let due = try #require(clock.takeNextWaiter())
+        sleeper.cancel()
+        #expect(clock.close() == 0)
+        due.resume()
+        await #expect(throws: CancellationError.self) { try await sleeper.value }
+    }
+
+    @Test
+    func closeEndsAPendingSleepWithoutCancellingItsTask() async throws {
+        let clock = TestClock()
+        let sleeper = Task { try await clock.sleep(for: .seconds(1)) }
+        try await clock.waitForSleepCount(1)
+
+        #expect(clock.close() == 1)
+        #expect(clock.close() == 0)
+        #expect(clock.pendingSleepCount == 0)
+        await #expect(throws: CancellationError.self) { try await sleeper.value }
+        #expect(!sleeper.isCancelled)
+    }
+
+    @Test
     func cancellationWakesSleeperImmediately() async throws {
         let clock = TestClock()
 

@@ -103,25 +103,48 @@ public final class TestClock: Clock, Sendable {
     public func sleep(until deadline: Instant, tolerance: Duration? = nil) async throws {
         try Task.checkCancellation()
 
-        let (waiter, observers, schedule) = try state.withLock { state in
+        // Establish registration order before concurrent callers can race to insert.
+        let (id, ready) = try state.withLock { state -> (UInt64?, [SleepCountObserver]) in
             guard !state.closed else { throw CancellationError() }
-            let observers = executor == nil ? state.recordSleep(until: deadline) : []
-            let waiter = deadline > state.now ? state.timers.insert(at: deadline) : nil
-            let schedule = executor != nil && waiter != nil && !state.advanceScheduled
-            if schedule { state.advanceScheduled = true }
-            return (waiter, observers, schedule)
+            if deadline > state.now { return (state.timers.register(), []) }
+            return (nil, executor == nil ? state.recordSleep(until: deadline) : [])
+        }
+        guard let id else {
+            for observer in ready { observer.channel.continuation.finish() }
+            try Task.checkCancellation()
+            return
         }
 
         try await withTaskCancellationHandler {
-            if schedule { executor?.scheduleAdvance(for: self) }
-            for observer in observers { observer.channel.continuation.finish() }
-            try Task.checkCancellation()
-            try await waiter?.wait()
+            try await withCheckedThrowingContinuation { (wake: TimerWaiter.Wake) in
+                do {
+                    let (pending, observers, schedule) = try state.withLock { state in
+                        // The clock may have advanced or closed since the first check.
+                        try Task.checkCancellation()
+                        guard !state.closed else { throw CancellationError() }
+                        let observers = executor == nil ? state.recordSleep(until: deadline) : []
+                        let pending = deadline > state.now
+                        if pending {
+                            state.timers.insert(id: id, at: deadline, wake: wake)
+                        }
+                        let schedule = executor != nil && pending && !state.advanceScheduled
+                        if schedule { state.advanceScheduled = true }
+                        return (pending, observers, schedule)
+                    }
+                    if schedule { executor?.scheduleAdvance(for: self) }
+                    for observer in observers { observer.channel.continuation.finish() }
+                    if !pending { wake.resume() }
+                } catch {
+                    wake.resume(throwing: error)
+                }
+            }
         } onCancel: {
-            guard let waiter else { return }
-            let removed = state.withLock { $0.timers.remove(waiter) }
+            let removed = state.withLock { $0.timers.remove(id: id) }
             removed?.cancel()
         }
+
+        // A task may be cancelled after expiry but before it runs again.
+        try Task.checkCancellation()
     }
 
     // One outstanding notification per clock, including while the waiter resumes.

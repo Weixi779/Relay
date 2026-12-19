@@ -6,26 +6,26 @@
 //  Copyright © 2026 Relay. All rights reserved.
 //
 
-/// Timers with the same deadline fire in registration order.
+/// Among pending timers with the same deadline, the earliest registration fires first.
 struct TimerQueue {
     private var waiters = Heap<TimerWaiter>()
-
-    // Each sleep gets a fresh sequence number. Using count would reuse numbers
-    // after a cancellation or pop while other timers are still pending.
-    private var registrationOrder: UInt64 = 0
+    private var nextID: UInt64 = 0
 
     var count: Int { waiters.count }
     var next: TimerWaiter? { waiters.peek }
 
-    mutating func insert(at deadline: TestClock.Instant) -> TimerWaiter {
-        let waiter = TimerWaiter(deadline: deadline, order: registrationOrder)
-        registrationOrder += 1
-        waiters.insert(waiter)
-        return waiter
+    // A sleep can be cancelled or expire before insertion. Never reuse its number.
+    mutating func register() -> UInt64 {
+        defer { nextID += 1 }
+        return nextID
     }
 
-    mutating func remove(_ waiter: TimerWaiter) -> TimerWaiter? {
-        waiters.remove(id: waiter.id)
+    mutating func insert(id: UInt64, at deadline: TestClock.Instant, wake: TimerWaiter.Wake) {
+        waiters.insert(TimerWaiter(id: id, deadline: deadline, wake: wake))
+    }
+
+    mutating func remove(id: UInt64) -> TimerWaiter? {
+        waiters.remove(id: id)
     }
 
     mutating func pop() -> TimerWaiter? {
