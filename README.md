@@ -2,7 +2,7 @@
 
 English · [简体中文](README-zh.md)
 
-Relay provides composable Swift primitives for retries, polling, timeouts and hedging. It uses no Foundation or external dependencies.
+Relay provides composable Swift primitives for retries, polling, timeouts, hedging and concurrency limits. It uses no Foundation or external dependencies.
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -91,6 +91,22 @@ func hedge<Value: Sendable>(
 ```
 
 `withRetry` inherits caller isolation. `withTimeout` and `withHedging` run child tasks and require Sendable results. Both wait for cancelled children to exit. Work that ignores cancellation can delay return.
+
+## Concurrency limits
+
+Share one limiter across callers to run up to four downloads at a time. Each operation runs in its caller's isolation domain.
+
+```swift
+let downloads = ConcurrencyLimiter(limit: 4)
+
+nonisolated(nonsending) func download<Value>(
+    _ fetch: () async throws -> Value
+) async throws -> Value {
+    try await downloads.withPermit(fetch)
+}
+```
+
+Waiters receive permits in registration order. When several permits become available, tasks can resume in a different order. Cancelling a waiter throws `CancellationError` and passes any reservation on. A running operation holds its permit until it returns or throws, even after cancellation.
 
 ## Testing
 

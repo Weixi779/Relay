@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Relay 为 Swift 提供可组合的重试、轮询、超时与对冲操作，无需 Foundation 或外部依赖。
+Relay 为 Swift 提供可组合的重试、轮询、超时、对冲与并发控制，无需 Foundation 或外部依赖。
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -91,6 +91,22 @@ func hedge<Value: Sendable>(
 ```
 
 `withRetry` 继承调用方隔离域。`withTimeout` 和 `withHedging` 在任务组内并发执行，要求结果符合 Sendable。两者返回前都等待取消的子任务退出，操作不配合取消时可能延迟返回。
+
+## 限制并发数
+
+多个调用方共享同一个实例，最多同时下载四张图片。每次下载都在调用方的隔离域内执行。
+
+```swift
+let downloads = ConcurrencyLimiter(limit: 4)
+
+nonisolated(nonsending) func download<Value>(
+    _ fetch: () async throws -> Value
+) async throws -> Value {
+    try await downloads.withPermit(fetch)
+}
+```
+
+等待者按登记顺序获得名额。多个名额同时归还时，任务实际恢复的顺序可能不同。等待期间取消会抛出 `CancellationError`，已预留的名额会转交给下一位等待者。正在运行的操作即使收到取消请求，也会持有名额直到返回或抛错。
 
 ## 测试
 
