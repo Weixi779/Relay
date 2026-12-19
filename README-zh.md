@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Relay 为 Swift 提供可组合的重试、轮询、超时、对冲与并发控制，无需 Foundation 或外部依赖。
+Relay 为 Swift 提供可组合的重试、轮询、超时、对冲、并发限制和请求合并，无需 Foundation 或外部依赖。
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -107,6 +107,23 @@ nonisolated(nonsending) func download<Value>(
 ```
 
 等待者按登记顺序获得名额。多个名额同时归还时，任务实际恢复的顺序可能不同。等待期间取消会抛出 `CancellationError`，已预留的名额会转交给下一位等待者。正在运行的操作即使收到取消请求，也会持有名额直到返回或抛错。
+
+## 合并请求
+
+每个账号共享一个 `Coalescer`。刷新凭证期间，只有第一个调用方的闭包会执行，仍在等待的调用方共享同一个结果或错误。完成后再次调用会发起新的刷新。
+
+```swift
+let refreshes = Coalescer<String>()
+
+// 每个需要新凭证的请求都从这里获取
+let token = try await refreshes.run {
+    try await client.refreshToken()
+}
+```
+
+取消只让当前调用方退出等待。即使所有人都已退出，刷新仍会继续，后来的调用方仍能加入。结果一旦分配给调用方，随后发生的取消就不会改变它。
+
+下载图片时，按图片标识分别持有合并器，在 `run` 内调用 `downloads.withPermit`，这样同一张图片的所有请求只占一个下载名额。
 
 ## 测试
 

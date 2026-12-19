@@ -2,7 +2,7 @@
 
 English · [简体中文](README-zh.md)
 
-Relay provides composable Swift primitives for retries, polling, timeouts, hedging and concurrency limits. It uses no Foundation or external dependencies.
+Relay provides composable Swift primitives for retries, polling, timeouts, hedging, concurrency limits and coalescing requests. It uses no Foundation or external dependencies.
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -107,6 +107,23 @@ nonisolated(nonsending) func download<Value>(
 ```
 
 Waiters receive permits in registration order. When several permits become available, tasks can resume in a different order. Cancelling a waiter throws `CancellationError` and passes any reservation on. A running operation holds its permit until it returns or throws, even after cancellation.
+
+## Coalescing requests
+
+Share one `Coalescer` per account to let overlapping calls share a token refresh. Only the first caller's closure runs. Everyone still waiting receives the same value or error. The next call after completion starts a new refresh.
+
+```swift
+let refreshes = Coalescer<String>()
+
+// In each request that needs a fresh token
+let token = try await refreshes.run {
+    try await client.refreshToken()
+}
+```
+
+Cancelling a caller withdraws it from the wait. The refresh keeps running even if everyone leaves, so a new caller can still join it. Once the result has been assigned to a caller, cancellation cannot replace it.
+
+For images, keep one coalescer per image identifier and call `downloads.withPermit` inside `run`. All callers waiting for the same image share one download permit.
 
 ## Testing
 
