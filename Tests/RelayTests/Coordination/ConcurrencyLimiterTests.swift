@@ -96,7 +96,7 @@ struct ConcurrencyLimiterTests {
                 started.continuation.finish()
                 try await limiter.withPermit { _ = Issue.record("Cancelled waiter ran") }
             }
-            // The waiter runs on this same actor until it suspends in acquire.
+            // The waiter runs on this same actor until it suspends.
             for await _ in started.stream {}
             queued.cancel()
             await #expect(throws: CancellationError.self) { try await queued.value }
@@ -116,7 +116,7 @@ struct ConcurrencyLimiterTests {
                 started.continuation.finish()
                 return try await limiter.withPermit { id }
             }
-            // This actor cannot resume here until the caller has suspended in acquire.
+            // This actor cannot resume here until the caller has suspended.
             for await _ in started.stream {}
             return task
         }
@@ -165,77 +165,128 @@ struct ConcurrencyLimiterTests {
     }
 
     @Test
-    func onlyTheReservedIdentityCanClaimAfterSlotReuse() throws {
-        var state = ConcurrencyLimiter.State(available: 1)
-        #expect(state.acquireOrEnqueue() == nil)
-        let first = try state.enqueue()
-        #expect(throws: CancellationError.self) { try state.claim(first) }
-        #expect(state.release() === first)
+    func cancellationBeforeRegistrationRecyclesOnlyAfterClaim() async throws {
+        let task = Task {
+            var state = ConcurrencyLimiter.State(available: 0)
+            let index = try state.allocate()
+            withUnsafeCurrentTask { $0?.cancel() }
+            #expect(state.withdraw(index) == nil)
 
-        // A new arrival cannot steal the reservation, even with an empty FIFO.
-        let second = try state.enqueue()
-        #expect(second.index != first.index)
-        try state.claim(first)
-        let third = try state.enqueue()
-        #expect(third.index == first.index)
-        #expect(state.withdraw(first) == nil)
-        #expect(state.release() === second)
-        try state.claim(second)
-        #expect(state.release() === third)
-        #expect(throws: CancellationError.self) { try state.claim(first) }
-        #expect(state.withdraw(first) == nil)
-        try state.claim(third)
-        #expect(state.release() == nil)
-        #expect(state.available == 1)
+            await withCheckedContinuation { continuation in
+                let queued = state.enqueueIfNeeded(index, continuation)
+                #expect(!queued)
+                continuation.resume()
+            }
+            let other = try state.allocate()
+            #expect(other != index)
+            #expect(throws: CancellationError.self) { try state.claim(index) }
+            #expect(try state.allocate() == index)
+            #expect(state.available == 0)
+        }
+        try await task.value
     }
 
     @Test
-    func cancelledReservationTransfersExactlyOnceDespiteLateWakeup() async throws {
-        var state = ConcurrencyLimiter.State(available: 1)
-        #expect(state.acquireOrEnqueue() == nil)
-        let first = try state.enqueue()
-        let second = try state.enqueue()
-        let reserved = state.release()
-        let delayed = try #require(reserved)
-        let transferred = state.withdraw(first)
-        let successor = try #require(transferred)
-        #expect(successor === second)
-        delayed.resume()
-        try await first.wait()
-        #expect(throws: CancellationError.self) { try state.claim(first) }
-        #expect(state.withdraw(first) == nil)
+    func releaseBeforeRegistrationReservesTheAvailablePermit() async throws {
+        var state = ConcurrencyLimiter.State(available: 0)
+        let index = try state.allocate()
+        #expect(state.release() == nil)
+        #expect(state.available == 1)
+
+        await withCheckedContinuation { continuation in
+            let queued = state.enqueueIfNeeded(index, continuation)
+            #expect(!queued)
+            continuation.resume()
+        }
         #expect(state.available == 0)
-        try state.claim(second)
-        #expect(state.withdraw(second) == nil)
+        try state.claim(index)
         #expect(state.release() == nil)
         #expect(state.available == 1)
     }
 
     @Test
-    func reservationsFollowRegistrationOrderEvenWhenClaimedInReverse() throws {
-        var state = ConcurrencyLimiter.State(available: 2)
-        #expect(state.acquireOrEnqueue() == nil)
-        #expect(state.acquireOrEnqueue() == nil)
-        let first = try state.enqueue()
-        let middle = try state.enqueue()
-        let last = try state.enqueue()
-        #expect(state.withdraw(middle) == nil)
-        let replacement = try state.enqueue()
-        #expect(state.release() === first)
-        #expect(state.release() === last)
+    func cancelledReservationTransfersBeforeItsSlotCanBeReused() async throws {
+        var state = ConcurrencyLimiter.State(available: 0)
+        let first = try state.allocate()
+        let second = try state.allocate()
+        let firstTask = try await state.enqueue(first)
+        let secondTask = try await state.enqueue(second)
+
+        // Hold the first wake-up while the successor claims the transferred permit.
+        let delayed = state.release()
+        let transferred = state.withdraw(first)
+        #expect(state.withdraw(first) == nil)
+        try #require(transferred).resume()
+        await secondTask.value
+        let other = try state.allocate()
+        #expect(other != first)
+        #expect(other != second)
+        try state.claim(second)
+
+        try #require(delayed).resume()
+        await firstTask.value
+        #expect(throws: CancellationError.self) { try state.claim(first) }
+        #expect(try state.allocate() == first)
+        #expect(state.release() == nil)
+        #expect(state.available == 1)
+    }
+
+    @Test
+    func reservationsFollowEnqueueOrderEvenWhenClaimedInReverse() async throws {
+        var state = ConcurrencyLimiter.State(available: 0)
+        let last = try state.allocate()
+        let first = try state.allocate()
+        let middle = try state.allocate()
+        let firstTask = try await state.enqueue(first)
+        let middleTask = try await state.enqueue(middle)
+        let lastTask = try await state.enqueue(last)
+
+        let withdrawn = state.withdraw(middle)
+        try #require(withdrawn).resume()
+        await middleTask.value
+        #expect(throws: CancellationError.self) { try state.claim(middle) }
+        let replacement = try state.allocate()
+        #expect(replacement == middle)
+        let replacementTask = try await state.enqueue(replacement)
+
+        let firstWake = state.release()
+        try #require(firstWake).resume()
+        await firstTask.value
+        let lastWake = state.release()
+        try #require(lastWake).resume()
+        await lastTask.value
         try state.claim(last)
         try state.claim(first)
-        #expect(state.release() === replacement)
-        #expect(state.withdraw(replacement) == nil)
-        #expect(state.withdraw(replacement) == nil)
+
+        let replacementWake = state.release()
+        try #require(replacementWake).resume()
+        await replacementTask.value
+        try state.claim(replacement)
+        #expect(state.release() == nil)
         #expect(state.release() == nil)
         #expect(state.available == 2)
     }
 }
 
 private extension ConcurrencyLimiter.State {
-    mutating func enqueue() throws -> ConcurrencyLimiter.Waiter {
-        let waiter = acquireOrEnqueue()
-        return try #require(waiter)
+    mutating func allocate() throws -> Int {
+        let index = acquireOrAllocate()
+        return try #require(index)
+    }
+
+    mutating func enqueue(_ index: Int) async throws -> Task<Void, Never> {
+        let channel = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let task = Task {
+            await withCheckedContinuation { continuation in
+                channel.continuation.yield(continuation)
+            }
+        }
+        var iterator = channel.stream.makeAsyncIterator()
+        let continuation = try #require(await iterator.next())
+        if !enqueueIfNeeded(index, continuation) {
+            continuation.resume()
+            Issue.record("Expected the caller to join the FIFO")
+        }
+        return task
     }
 }

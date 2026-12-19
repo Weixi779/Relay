@@ -34,105 +34,103 @@ public final class ConcurrencyLimiter: Sendable {
     public nonisolated(nonsending) func withPermit<Value>(
         _ operation: () async throws -> Value,
     ) async throws -> Value {
-        try await acquire()
+        try Task.checkCancellation()
+        if let index = state.withLock({ $0.acquireOrAllocate() }) {
+            try await waitForPermit(index)
+        }
         defer { release() }
 
         try Task.checkCancellation()
         return try await operation()
     }
 
-    private nonisolated(nonsending) func acquire() async throws {
-        try Task.checkCancellation()
-        guard let waiter = state.withLock({ $0.acquireOrEnqueue() }) else { return }
-
-        do {
-            try await withTaskCancellationHandler {
-                try await waiter.wait()
-                try state.withLock { try $0.claim(waiter) }
-            } onCancel: {
-                withdraw(waiter)
+    private nonisolated(nonsending) func waitForPermit(_ index: Int) async throws {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let queued = state.withLock { $0.enqueueIfNeeded(index, continuation) }
+                if !queued { continuation.resume() }
             }
-        } catch {
-            // The stream can observe cancellation before onCancel runs.
-            // Complete withdrawal before returning to the caller in either order.
-            withdraw(waiter)
-            throw error
+        } onCancel: {
+            let waiter = state.withLock { $0.withdraw(index) }
+            waiter?.resume()
         }
-    }
 
-    private func withdraw(_ waiter: Waiter) {
-        let next = state.withLock { $0.withdraw(waiter) }
-        next?.resume()
+        // Only this caller recycles the slot, after onCancel can no longer use its index.
+        try state.withLock { try $0.claim(index) }
     }
 
     private func release() {
-        let next = state.withLock { $0.release() }
-        next?.resume()
+        let waiter = state.withLock { $0.release() }
+        waiter?.resume()
     }
 
-    // One channel per registration. A finish before wait() is preserved.
+    // Keep the optional return from release() reference-sized on the fast path.
     final class Waiter: Sendable {
-        let index: Int
-        private let channel = AsyncStream<Never>.makeStream()
+        private let continuation: CheckedContinuation<Void, Never>
 
-        fileprivate init(index: Int) {
-            self.index = index
-        }
-
-        func wait() async throws {
-            for await _ in channel.stream {}
-            try Task.checkCancellation()
+        init(_ continuation: CheckedContinuation<Void, Never>) {
+            self.continuation = continuation
         }
 
         func resume() {
-            channel.continuation.finish()
+            continuation.resume()
         }
     }
 
     struct State {
         private struct Node {
-            enum Phase { case waiting, reserved }
+            enum Phase {
+                case waiting(Waiter)
+                case reserved
+            }
 
-            let waiter: Waiter
             var previous: Int?
             var next: Int?
-            var phase: Phase = .waiting
+            let phase: Phase
         }
 
         private(set) var available: Int
         private var head: Int?
         private var tail: Int?
 
-        // Only waiting nodes are linked. A reservation keeps its slot until
-        // claim or withdrawal. Reuse vacant slots without moving live indices.
-        // Both arrays retain capacity after a burst of waiters.
+        // Only waiting nodes are linked. A nil slot outside the free list belongs
+        // to a caller before registration or after withdrawal. Both arrays retain
+        // capacity after a burst of waiters.
         private var nodes: [Node?] = []
         private var freeList: [Int] = []
 
         init(available: Int) { self.available = available }
 
-        mutating func acquireOrEnqueue() -> Waiter? {
+        // A nil result means the caller already owns a permit.
+        mutating func acquireOrAllocate() -> Int? {
             if available > 0 {
                 available -= 1
                 return nil
             }
 
-            let index = freeList.popLast() ?? nodes.count
-            let waiter = Waiter(index: index)
-            let node = Node(waiter: waiter, previous: tail)
-            if index == nodes.count {
-                nodes.append(node)
-            } else {
-                nodes[index] = node
+            if let index = freeList.popLast() { return index }
+            let index = nodes.count
+            nodes.append(nil)
+            return index
+        }
+
+        // FIFO order starts here. Cancellation or release can precede registration.
+        mutating func enqueueIfNeeded(_ index: Int, _ continuation: CheckedContinuation<Void, Never>) -> Bool {
+            guard !Task.isCancelled else { return false }
+            if available > 0 {
+                available -= 1
+                nodes[index] = Node(phase: .reserved)
+                return false
             }
 
+            nodes[index] = Node(previous: tail, phase: .waiting(Waiter(continuation)))
             if let tail {
                 nodes[tail]!.next = index
             } else {
                 head = index
             }
             tail = index
-            return waiter
+            return true
         }
 
         // Reserve under the lock before waking the task. A new caller must
@@ -143,32 +141,35 @@ public final class ConcurrencyLimiter: Sendable {
                 return nil
             }
 
-            unlink(at: head)
-            // The former head already has no predecessor.
-            nodes[head]!.next = nil
-            nodes[head]!.phase = .reserved
-            return nodes[head]!.waiter
-        }
-
-        mutating func claim(_ waiter: Waiter) throws {
-            let index = waiter.index
-            guard let node = nodes[index], node.waiter === waiter, node.phase == .reserved else {
-                throw CancellationError()
+            guard case let .waiting(waiter) = nodes[head]!.phase else {
+                preconditionFailure("Only waiting nodes belong in the FIFO")
             }
-            recycle(index)
+            unlink(at: head)
+            nodes[head] = Node(phase: .reserved)
+            return waiter
         }
 
-        mutating func withdraw(_ waiter: Waiter) -> Waiter? {
-            let index = waiter.index
-            // A late cancellation or cleanup can observe a new occupant at the same index.
-            guard let node = nodes[index], node.waiter === waiter else { return nil }
+        mutating func claim(_ index: Int) throws {
+            defer {
+                nodes[index] = nil
+                freeList.append(index)
+            }
+            guard let node = nodes[index] else { throw CancellationError() }
+            guard case .reserved = node.phase else {
+                preconditionFailure("A queued caller cannot claim a permit")
+            }
+        }
+
+        mutating func withdraw(_ index: Int) -> Waiter? {
+            guard let node = nodes[index] else { return nil }
             switch node.phase {
-            case .waiting:
+            case let .waiting(waiter):
                 unlink(at: index)
-                recycle(index)
-                return nil
+                nodes[index] = nil
+                return waiter
             case .reserved:
-                recycle(index)
+                // The releaser already owns this wake-up. Transfer the permit immediately.
+                nodes[index] = nil
                 return release()
             }
         }
@@ -186,11 +187,6 @@ public final class ConcurrencyLimiter: Sendable {
             } else {
                 tail = previous
             }
-        }
-
-        private mutating func recycle(_ index: Int) {
-            nodes[index] = nil
-            freeList.append(index)
         }
     }
 }
