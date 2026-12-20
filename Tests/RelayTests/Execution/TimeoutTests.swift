@@ -160,12 +160,44 @@ struct TimeoutTests {
     }
 
     @Test
+    func transfersNonSendableCaptureToOperation() async throws {
+        final class Box { var value = 0 }
+        let box = Box()
+
+        let value = try await withTimeout(after: .seconds(5), clock: TestClock()) {
+            box.value += 1
+            return box.value
+        }
+
+        #expect(value == 1)
+    }
+
+    @Test
+    func inheritsActorIsolationInOperation() async throws {
+        actor Counter {
+            var count = 0
+
+            func increment() async throws -> Int {
+                try await withTimeout(after: .seconds(5), clock: TestClock()) {
+                    await Task.yield()
+                    self.assertIsolated()
+                    self.count += 1
+                    return self.count
+                }
+            }
+        }
+
+        #expect(try await Counter().increment() == 1)
+    }
+
+    @Test
     @MainActor
-    func canBeAwaitedFromMainActorAndReturnsToMainActor() async throws {
+    func inheritsMainActorAndReturnsToMainActor() async throws {
         let clock = TestClock()
 
         let result = try await withTimeout(after: .seconds(5), clock: clock) {
-            "from-child-task"
+            MainActor.assertIsolated()
+            return "from-child-task"
         }
 
         MainActor.assertIsolated()

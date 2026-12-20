@@ -176,17 +176,3 @@ private final class Core<S: Storage>: Sendable {
         }
     }
 }
-
-// Both writes require a disconnected value. Exclusive replacement is the only
-// way to get the old value out. A borrowed getter could leak an alias.
-private struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
-    private nonisolated(unsafe) var value: Value
-
-    init(_ value: consuming sending Value) {
-        self.value = value
-    }
-
-    mutating func exchange(_ newValue: consuming sending Value) -> sending Value {
-        Swift.exchange(&value, with: newValue)
-    }
-}

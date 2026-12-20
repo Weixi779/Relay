@@ -23,8 +23,9 @@ private enum TimeoutRaceResult<R: Sendable>: Sendable {
 
 /// Run an async operation with a structured timeout, cancelling the operation if the deadline elapses.
 ///
-/// The operation executes concurrently against a timer in a `TaskGroup`, so `R` conforms to `Sendable`
-/// matching Swift's `withThrowingTaskGroup` contract.
+/// One child task runs the operation, preserving the closure's actor isolation.
+/// The closure can transfer non-`Sendable` captures to that child. The result
+/// must be `Sendable` to cross the task group boundary.
 ///
 /// Cancellation semantics:
 /// - If the parent task is already cancelled or cancelled externally while running, `CancellationError`
@@ -45,7 +46,7 @@ private enum TimeoutRaceResult<R: Sendable>: Sendable {
 public func withTimeout<R: Sendable, C: Clock<Duration>>(
     after duration: Duration,
     clock: C = ContinuousClock(),
-    operation: @Sendable @escaping () async throws -> R,
+    @_inheritActorContext operation: sending @escaping @isolated(any) () async throws -> R,
 ) async throws -> R {
     precondition(duration >= .zero, "timeout duration must be >= 0")
     try Task.checkCancellation()
@@ -55,9 +56,14 @@ public func withTimeout<R: Sendable, C: Clock<Duration>>(
     }
 
     let deadline = clock.now.advanced(by: duration)
+    var pending = Disconnected(Optional(operation))
     let result: TimeoutRaceResult<R>
     do {
         result = try await withThrowingTaskGroup(of: TimeoutRaceResult<R>.self) { group in
+            // Only the operation child receives the closure. The timer never needs it.
+            guard let operation = pending.exchange(nil) else {
+                preconditionFailure("The task group body must run only once.")
+            }
             group.addTask {
                 try Task.checkCancellation()
                 guard clock.now < deadline else { return .timedOut }

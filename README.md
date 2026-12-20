@@ -98,7 +98,9 @@ func hedge<Value: Sendable>(
 }
 ```
 
-`withRetry` inherits caller isolation. `withTimeout` and `withHedging` run child tasks and require Sendable results. Both wait for cancelled children to exit. Work that ignores cancellation can delay return.
+`withRetry` inherits caller isolation. `withTimeout` transfers the operation to one child task, preserving the closure's actor isolation and allowing non-`Sendable` captures to move with it. `withHedging` can run the same operation concurrently more than once, so it requires an `@Sendable` closure.
+
+`withTimeout` and `withHedging` require `Sendable` results. Both wait for cancelled children to exit. Work that ignores cancellation can delay return.
 
 ## Concurrency limits
 

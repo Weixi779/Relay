@@ -98,7 +98,9 @@ func hedge<Value: Sendable>(
 }
 ```
 
-`withRetry` 继承调用方隔离域。`withTimeout` 和 `withHedging` 在任务组内并发执行，要求结果符合 Sendable。两者返回前都等待取消的子任务退出，操作不配合取消时可能延迟返回。
+`withRetry` 继承调用方隔离域。`withTimeout` 将操作交给一个子任务，保留闭包的 actor 隔离域，允许转移非 `Sendable` 的捕获值。`withHedging` 可能并发执行同一个操作多次，因此要求闭包符合 `@Sendable`。
+
+`withTimeout` 和 `withHedging` 都要求结果符合 `Sendable`。两者返回前都等待取消的子任务退出，操作不配合取消时可能延迟返回。
 
 ## 限制并发数
 
