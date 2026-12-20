@@ -2,7 +2,7 @@
 
 English · [简体中文](README-zh.md)
 
-Relay provides composable Swift primitives for retries, polling, timeouts, hedging, concurrency limits and coalescing requests. It uses no Foundation or external dependencies.
+Relay provides composable Swift primitives for retries, polling, timeouts, hedging, concurrency limits, coalescing requests, and skipping overlapping calls. It uses no Foundation or external dependencies.
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -137,6 +137,27 @@ let data = try await images.run(for: imageID) {
 ```
 
 Different keys can run concurrently. Completion removes the key, so a later call starts fresh. Both coalescers are structs. Copies share in-flight work, and each new initialization creates an independent coalescer.
+
+## Skipping overlapping calls
+
+Use `Droppable` to ignore repeated taps while a submission is in progress. Use `KeyedDroppable` to skip repeated taps on the same comment while allowing other comments to load.
+
+```swift
+let submission = Droppable()
+let expansion = KeyedDroppable<Comment.ID>()
+
+// In the submit handler
+let performed = try await submission.run {
+    try await submitOrder()
+}
+
+// In the comment handler
+await expansion.run(for: comment.id) {
+    await loadReplies(for: comment)
+}
+```
+
+Keep these handles across taps. Copies share the running state. An overlapping call returns `false` immediately. Otherwise, the operation runs in the caller's isolation domain and returns `true` on success. You can ignore the Boolean. The operation decides how to handle cancellation and keeps its place until it returns or throws. Errors propagate to the caller.
 
 ## Testing
 

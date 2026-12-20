@@ -17,7 +17,7 @@ Swift 负责并发执行。Relay 提供可独立使用、按需组合的异步�
 | 目录 | 问题 | 进度 |
 | --- | --- | --- |
 | [Execution](Sources/Relay/Execution) | 一次调用怎样重试、竞速或超时？ | Phase 1、2 已完成 |
-| [Coordination](#coordination) | 多个调用同时到来时，哪些需要等待、合并或跳过？ | 已实现 `ConcurrencyLimiter`、`Coalescer`、`KeyedCoalescer` |
+| [Coordination](#coordination) | 多个调用同时到来时，哪些需要等待、合并或跳过？ | 已实现 `ConcurrencyLimiter`、`Coalescer`、`KeyedCoalescer`、`Droppable`、`KeyedDroppable` |
 
 ## Phase 1：执行与重试
 
@@ -174,7 +174,7 @@ func retriesRunInVirtualTime() async throws {
 
 多个独立的 `Task` 可以并发执行，同一个 `Task` 里依次 `await` 就能顺序执行。当调用方共享工作或资源时，**第一个调用还在执行，第二个调用来了怎么办？**
 
-下面三个原语按顺序逐个设计和验证。每个都能单独使用，由调用方通过作用域嵌套决定组合顺序。
+下面三类原语都能单独使用，由调用方通过作用域嵌套决定组合顺序。
 
 ### 1. ConcurrencyLimiter · 限制并发数
 
@@ -200,12 +200,15 @@ func retriesRunInVirtualTime() async throws {
 - [x] 取消只撤回当前调用方。即使所有调用方都已离开，新调用仍能加入尚未完成的操作。
 - [x] 与 `ConcurrencyLimiter` 组合时先合并、再申请名额。四个视图请求同一张图只占一个名额，另一张图仍能开始下载。
 
-### 3. Droppable · 拒绝重复进入
+### 3. Droppable 与 KeyedDroppable · 跳过重复调用
 
 评论 A 正在展开回复时，再点 A 就跳过这次点击，点击评论 B 仍可立即加载。第一次加载结束后，可以再次展开 A。
 
-- [ ] 支持单个操作防重入和按标识分别防重入。被拒绝的调用立即返回，无需等待已有操作，也不接收它的结果。
-- [ ] 验证正常返回和抛错都会解除占用。调用方能区分本次被跳过和操作成功返回 `nil`。
+[实现](Sources/Relay/Coordination/Droppable.swift) · [测试](Tests/RelayTests/Coordination/DroppableTests.swift)
+
+- [x] `Droppable` 跟踪单个操作，`KeyedDroppable` 按标识分别防重入。副本共享占用状态，重新初始化的实例彼此独立。
+- [x] 重复调用立即返回 `false`。闭包在调用方的隔离域内执行，成功后返回 `true`，错误原样抛出。调用方可以忽略返回值。
+- [x] 操作自行决定如何响应取消，直到返回或抛错才解除占用。
 
 ### 后续探索
 

@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Relay 为 Swift 提供可组合的重试、轮询、超时、对冲、并发限制和请求合并，无需 Foundation 或外部依赖。
+Relay 为 Swift 提供可组合的重试、轮询、超时、对冲、并发限制、请求合并和防重入原语，无需 Foundation 或外部依赖。
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -137,6 +137,27 @@ let data = try await images.run(for: imageID) {
 ```
 
 不同 key 可以并发执行。操作完成时移除对应的 key，下次调用会重新执行。两个合并器都是结构体，复制后仍共享进行中的工作，重新初始化才会得到独立的合并器。
+
+## 跳过重复调用
+
+用 `Droppable` 忽略订单提交期间的重复点击。用 `KeyedDroppable` 按评论 ID 防重入，加载评论 A 的回复时，再点 A 会跳过，点击 B 仍可立即加载。
+
+```swift
+let submission = Droppable()
+let expansion = KeyedDroppable<Comment.ID>()
+
+// 点击提交时
+let performed = try await submission.run {
+    try await submitOrder()
+}
+
+// 点击展开评论时
+await expansion.run(for: comment.id) {
+    await loadReplies(for: comment)
+}
+```
+
+多次点击复用同一个实例，副本也共享占用状态。重复调用立即返回 `false`。获得执行权后，闭包在调用方的隔离域内运行，成功返回 `true`，错误原样抛出。调用方可以忽略布尔值。闭包自行决定如何响应取消，直到返回或抛错才解除占用。
 
 ## 测试
 
