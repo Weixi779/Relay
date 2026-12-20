@@ -104,16 +104,11 @@ struct TestSchedulerTests {
     @Test
     func hedgeCancelsSlowAttemptWithoutAdvancingToItsDeadline() async throws {
         try await withTestClock { clock in
-            let attempts = Mutex(0)
-            let winner = try await withHedging(delay: .constant(.milliseconds(300)), clock: clock) {
-                let index = attempts.withLock { count in
-                    count += 1
-                    return count
-                }
-                if index == 1 { try await clock.sleep(for: .seconds(60)) }
-                return index
+            let winner = try await withHedging(delay: .constant(.milliseconds(300)), clock: clock) { attempt in
+                if attempt.index == 0 { try await clock.sleep(for: .seconds(60)) }
+                return attempt
             }
-            #expect(winner == 2)
+            #expect(winner == Attempt(index: 1, elapsed: .milliseconds(300)))
             #expect(clock.now.offset == .milliseconds(300))
         }
     }

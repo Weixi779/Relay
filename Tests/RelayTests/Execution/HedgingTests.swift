@@ -28,6 +28,21 @@ private struct FailingHedgeClock: Clock {
     }
 }
 
+private struct StaleTimerClock: Clock {
+    let timeline: TestClock
+    let failFirstTimer: Bool
+
+    var now: TestClock.Instant { timeline.now }
+    var minimumResolution: Duration { timeline.minimumResolution }
+
+    func sleep(until deadline: TestClock.Instant, tolerance: Duration?) async throws {
+        try await timeline.sleep(until: deadline, tolerance: tolerance)
+        if failFirstTimer, deadline.offset == .seconds(10) {
+            throw HedgeSampleError.timerFailed
+        }
+    }
+}
+
 @Suite
 struct HedgingTests {
     @Test
@@ -55,7 +70,6 @@ struct HedgingTests {
     @Test
     func slowFirstAttemptLaunchesBackupWhichWinsAndCancelsFirst() async throws {
         let clock = TestClock()
-        let attempts = Mutex(0)
         let firstCancelled = Mutex(false)
 
         let task = Task {
@@ -63,12 +77,8 @@ struct HedgingTests {
                 maxAttempts: 2,
                 delay: .constant(.seconds(1)),
                 clock: clock,
-            ) {
-                let index = attempts.withLock { count -> Int in
-                    count += 1
-                    return count
-                }
-                if index == 1 {
+            ) { attempt in
+                if attempt.index == 0 {
                     return try await withTaskCancellationHandler {
                         try await clock.sleep(for: .seconds(10))
                         return "slow-first"
@@ -86,7 +96,6 @@ struct HedgingTests {
 
         let result = try await task.value
         #expect(result == "fast-backup")
-        #expect(attempts.withLock { $0 } == 2)
         #expect(firstCancelled.withLock { $0 })
         #expect(clock.pendingSleepCount == 0)
     }
@@ -94,7 +103,6 @@ struct HedgingTests {
     @Test
     func firstAttemptCanStillWinAfterBackupLaunches() async throws {
         let clock = TestClock()
-        let attempts = Mutex(0)
         let backupCancelled = Mutex(false)
 
         let task = Task {
@@ -102,12 +110,8 @@ struct HedgingTests {
                 maxAttempts: 2,
                 delay: .constant(.seconds(1)),
                 clock: clock,
-            ) {
-                let index = attempts.withLock { count -> Int in
-                    count += 1
-                    return count
-                }
-                if index == 1 {
+            ) { attempt in
+                if attempt.index == 0 {
                     try await clock.sleep(for: .seconds(3))
                     return "first-won"
                 }
@@ -137,27 +141,86 @@ struct HedgingTests {
     @Test
     func earlyFailureLaunchesNextAttemptImmediatelyWithoutWaitingForDelay() async throws {
         let clock = TestClock()
-        let attempts = Mutex(0)
 
         let result = try await withHedging(
             maxAttempts: 2,
             delay: .constant(.seconds(30)),
             clock: clock,
-        ) {
-            let index = attempts.withLock { count -> Int in
-                count += 1
-                return count
+        ) { attempt in
+            if attempt.index == 0 {
+                throw HedgeSampleError.failed(0)
             }
-            if index == 1 {
-                throw HedgeSampleError.failed(1)
-            }
-            return "recovered-immediately"
+            return attempt
         }
 
-        #expect(result == "recovered-immediately")
-        #expect(attempts.withLock { $0 } == 2)
+        #expect(result == Attempt(index: 1, elapsed: .zero))
         #expect(clock.now.offset == .zero)
         #expect(clock.pendingSleepCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func earlyFailureInvalidatesBothOutcomesOfTheOldTimer(failFirstTimer: Bool) async throws {
+        try await withTestClock { timeline in
+            let clock = StaleTimerClock(timeline: timeline, failFirstTimer: failFirstTimer)
+            let delays = Mutex<[Attempt]>([])
+            let result = try await withHedging(
+                maxAttempts: 3,
+                delay: .custom { attempt in
+                    delays.withLock { $0.append(attempt) }
+                    return .seconds(10)
+                },
+                clock: clock,
+            ) { attempt in
+                if attempt.index == 0 {
+                    try await timeline.sleep(for: .seconds(3))
+                    throw HedgeSampleError.failed(0)
+                }
+                if attempt.index == 1 {
+                    try await timeline.sleep(for: .seconds(30))
+                }
+                return attempt
+            }
+
+            // Attempt 1 started at 3s. Only its timer at 13s can launch attempt 2.
+            #expect(result == Attempt(index: 2, elapsed: .seconds(13)))
+            #expect(delays.withLock { $0 } == [
+                Attempt(index: 0),
+                Attempt(index: 1, elapsed: .seconds(3)),
+            ])
+            #expect(timeline.pendingSleepCount == 0)
+        }
+    }
+
+    @Test
+    @MainActor
+    func bothOverloadsEnterOnMainActorBeforeFirstSuspension() async throws {
+        let clock = TestClock()
+        try await withHedging(maxAttempts: 1, clock: clock) {
+            MainActor.preconditionIsolated()
+        }
+        let index = try await withHedging(maxAttempts: 1, clock: clock) { attempt in
+            MainActor.preconditionIsolated()
+            return attempt.index
+        }
+        #expect(index == 0)
+    }
+
+    @Test
+    func preservesInstanceActorIsolationAcrossSuspension() async throws {
+        actor Counter {
+            var count = 0
+
+            func increment() async throws -> Int {
+                try await withHedging(maxAttempts: 1, clock: TestClock()) { _ in
+                    self.preconditionIsolated()
+                    self.count += 1
+                    await Task.yield()
+                    self.preconditionIsolated()
+                    return self.count
+                }
+            }
+        }
+        #expect(try await Counter().increment() == 1)
     }
 
     @Test
@@ -196,48 +259,41 @@ struct HedgingTests {
     @Test
     func allAttemptsFailingThrowsLastError() async {
         let clock = TestClock()
-        let attempts = Mutex(0)
 
-        await #expect(throws: HedgeSampleError.failed(3)) {
+        await #expect(throws: HedgeSampleError.failed(2)) {
             _ = try await withHedging(
                 maxAttempts: 3,
                 delay: .constant(.seconds(10)),
                 clock: clock,
-            ) { () async throws -> String in
-                let index = attempts.withLock { count -> Int in
-                    count += 1
-                    return count
-                }
-                throw HedgeSampleError.failed(index)
+            ) { attempt -> String in
+                throw HedgeSampleError.failed(attempt.index)
             }
         }
 
-        #expect(attempts.withLock { $0 } == 3)
         #expect(clock.pendingSleepCount == 0)
     }
 
-    @Test
+    @Test(.timeLimit(.minutes(1)))
     func zeroDelayLaunchesAllAttemptsConcurrently() async throws {
         let clock = TestClock()
-        let attempts = Mutex(0)
+        let attempts = Mutex<[Int]>([])
 
         let result = try await withHedging(
             maxAttempts: 3,
             delay: .none,
             clock: clock,
-        ) {
-            let index = attempts.withLock { count -> Int in
-                count += 1
-                return count
-            }
-            if index < 3 {
+        ) { attempt in
+            attempts.withLock { $0.append(attempt.index) }
+            if attempt.index == 2 {
+                try await clock.waitForSleepCount(2)
+            } else {
                 try await clock.sleep(for: .seconds(10))
             }
-            return "winner-\(index)"
+            return attempt
         }
 
-        #expect(result == "winner-3")
-        #expect(attempts.withLock { $0 } == 3)
+        #expect(result == Attempt(index: 2))
+        #expect(attempts.withLock { $0.sorted() } == [0, 1, 2])
         #expect(clock.pendingSleepCount == 0)
     }
 

@@ -50,7 +50,9 @@ func load<Value: Sendable>(
         backoff: .constant(.milliseconds(200)),
         shouldRetry: { error, _ in error is TimeoutError }
     ) {
-        try await withTimeout(after: .seconds(2), operation: fetch)
+        try await withTimeout(after: .seconds(2)) {
+            try await fetch()
+        }
     }
 }
 ```
@@ -94,11 +96,27 @@ func poll<Value: ~Copyable>(_ read: () async throws -> Value?) async throws -> V
 func hedge<Value: Sendable>(
     _ fetch: @escaping @Sendable () async throws -> Value
 ) async throws -> Value {
-    try await withHedging(maxAttempts: 2, delay: .constant(.milliseconds(150)), operation: fetch)
+    try await withHedging(delay: .constant(.milliseconds(150))) {
+        try await fetch()
+    }
 }
 ```
 
-`withRetry` 继承调用方隔离域。`withTimeout` 将操作交给一个子任务，保留闭包的 actor 隔离域，允许转移非 `Sendable` 的捕获值。`withHedging` 可能并发执行同一个操作多次，因此要求闭包符合 `@Sendable`。
+不同尝试可以访问不同的镜像。任务组在添加子任务前分配从 0 开始的 `attempt.index`，并用 `attempt.elapsed` 记录此时距会话开始的时间。子任务实际执行的顺序可能不同。
+
+```swift
+func fetchFromMirrors<Value: Sendable>(
+    _ mirrors: [String],
+    fetch: @escaping @Sendable (String) async throws -> Value
+) async throws -> Value {
+    precondition(!mirrors.isEmpty)
+    return try await withHedging(maxAttempts: mirrors.count) { attempt in
+        try await fetch(mirrors[attempt.index])
+    }
+}
+```
+
+`withRetry` 继承调用方隔离域。`withTimeout` 将操作交给一个子任务，保留闭包的 actor 隔离域，允许转移非 `Sendable` 的捕获值。`withHedging` 也保留闭包的 actor 隔离域。同一闭包可能被多个子任务并发调用，因此需要 `@Sendable`。
 
 `withTimeout` 和 `withHedging` 都要求结果符合 `Sendable`。两者返回前都等待取消的子任务退出，操作不配合取消时可能延迟返回。
 

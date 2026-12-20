@@ -50,7 +50,9 @@ func load<Value: Sendable>(
         backoff: .constant(.milliseconds(200)),
         shouldRetry: { error, _ in error is TimeoutError }
     ) {
-        try await withTimeout(after: .seconds(2), operation: fetch)
+        try await withTimeout(after: .seconds(2)) {
+            try await fetch()
+        }
     }
 }
 ```
@@ -94,11 +96,27 @@ Use only for idempotent work. Stagger overlapping attempts and take the first su
 func hedge<Value: Sendable>(
     _ fetch: @escaping @Sendable () async throws -> Value
 ) async throws -> Value {
-    try await withHedging(maxAttempts: 2, delay: .constant(.milliseconds(150)), operation: fetch)
+    try await withHedging(delay: .constant(.milliseconds(150))) {
+        try await fetch()
+    }
 }
 ```
 
-`withRetry` inherits caller isolation. `withTimeout` transfers the operation to one child task, preserving the closure's actor isolation and allowing non-`Sendable` captures to move with it. `withHedging` can run the same operation concurrently more than once, so it requires an `@Sendable` closure.
+Each attempt can use a different mirror. The group assigns a zero-based `attempt.index` and records `attempt.elapsed` since the session began before adding each child. Children may run in a different order.
+
+```swift
+func fetchFromMirrors<Value: Sendable>(
+    _ mirrors: [String],
+    fetch: @escaping @Sendable (String) async throws -> Value
+) async throws -> Value {
+    precondition(!mirrors.isEmpty)
+    return try await withHedging(maxAttempts: mirrors.count) { attempt in
+        try await fetch(mirrors[attempt.index])
+    }
+}
+```
+
+`withRetry` inherits caller isolation. `withTimeout` transfers the operation to one child task, preserving the closure's actor isolation and allowing non-`Sendable` captures to move with it. `withHedging` also preserves the closure's actor isolation. Multiple children can invoke the closure concurrently, so it must be `@Sendable`.
 
 `withTimeout` and `withHedging` require `Sendable` results. Both wait for cancelled children to exit. Work that ignores cancellation can delay return.
 

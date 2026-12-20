@@ -6,7 +6,7 @@
 //  Copyright © 2026 Relay. All rights reserved.
 //
 
-/// A zero-based attempt and the elapsed time when its policy is evaluated.
+/// A snapshot of an attempt’s zero-based index and elapsed session time.
 public struct Attempt: Equatable, Hashable, Sendable {
     /// Zero-based index of the current attempt.
     public let index: Int

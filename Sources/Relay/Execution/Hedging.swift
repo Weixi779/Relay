@@ -9,8 +9,22 @@
 private enum HedgeEvent<R: Sendable>: Sendable {
     case success(R)
     case failure(any Error)
-    case launchNext(generation: Int)
-    case timerFailed(generation: Int, error: any Error)
+    case timer(nextIndex: Int, result: Result<Void, any Error>)
+}
+
+/// Run the same idempotent operation in overlapping attempts, keeping the first success.
+///
+/// Each attempt preserves the closure's actor isolation. Use the overload that takes
+/// an `Attempt` to select a different replica for each request.
+public func withHedging<R: Sendable, C: Clock<Duration>>(
+    maxAttempts: Int = 2,
+    delay: Backoff = .constant(.milliseconds(100)),
+    clock: C = ContinuousClock(),
+    @_inheritActorContext operation: @Sendable @escaping @isolated(any) () async throws -> R,
+) async throws -> R {
+    try await withHedging(maxAttempts: maxAttempts, delay: delay, clock: clock) { _ in
+        try await operation()
+    }
 }
 
 /// Execute an idempotent async operation with hedged (staggered concurrent) backup attempts
@@ -24,6 +38,10 @@ private enum HedgeEvent<R: Sendable>: Sendable {
 /// If all currently running attempts fail while additional attempts remain, the next attempt
 /// launches immediately without waiting for the pending hedge delay.
 ///
+/// Each attempt preserves the closure's actor isolation. The group assigns a zero-based
+/// index and samples elapsed time before adding each child. Children may run in a
+/// different order. The delay before the next attempt uses the same snapshot.
+///
 /// - Important: Only use `withHedging` for **idempotent** operations, because multiple attempts
 ///   may execute concurrently.
 ///
@@ -31,7 +49,7 @@ private enum HedgeEvent<R: Sendable>: Sendable {
 ///   - maxAttempts: Maximum number of total attempts, including the initial attempt. Must be > 0.
 ///   - delay: Backoff plan computing the stagger delay before launching each subsequent hedge.
 ///   - clock: Clock used to schedule hedge delays.
-///   - operation: Concurrent idempotent async operation to hedge.
+///   - operation: The operation to run with each attempt's index and elapsed time.
 /// - Returns: The result of the first attempt to succeed.
 /// - Throws: `CancellationError` if the parent task is cancelled or an attempt reports cancellation,
 ///   the last error if every attempt fails, or an error from the current hedge timer.
@@ -39,56 +57,45 @@ public func withHedging<R: Sendable, C: Clock<Duration>>(
     maxAttempts: Int = 2,
     delay: Backoff = .constant(.milliseconds(100)),
     clock: C = ContinuousClock(),
-    operation: @Sendable @escaping () async throws -> R,
+    @_inheritActorContext operation: @Sendable @escaping @isolated(any) (Attempt) async throws -> R,
 ) async throws -> R {
     precondition(maxAttempts > 0, "maxAttempts must be > 0")
     try Task.checkCancellation()
 
     let start = clock.now
-
     let outcome: Result<R, any Error> = await withTaskGroup(of: HedgeEvent<R>.self) { group in
         var startedAttempts = 0
         var inFlightAttempts = 0
-        var timerGeneration = 0
 
-        func launchAttempt(in group: inout TaskGroup<HedgeEvent<R>>) -> Bool {
-            let added = group.addTaskUnlessCancelled {
-                do {
-                    try Task.checkCancellation()
-                    return .success(try await operation())
-                } catch {
-                    return .failure(error)
+        func launchAttempts(in group: inout TaskGroup<HedgeEvent<R>>) {
+            while startedAttempts < maxAttempts, !Task.isCancelled {
+                let attempt = Attempt(index: startedAttempts, elapsed: start.duration(to: clock.now))
+                let added = group.addTaskUnlessCancelled {
+                    do {
+                        try Task.checkCancellation()
+                        return .success(try await operation(attempt))
+                    } catch {
+                        return .failure(error)
+                    }
                 }
-            }
-            if added {
+                guard added else { return }
                 startedAttempts += 1
                 inFlightAttempts += 1
-            }
-            return added
-        }
 
-        func scheduleNextHedgeIfNeeded(in group: inout TaskGroup<HedgeEvent<R>>) {
-            while startedAttempts < maxAttempts, !Task.isCancelled {
-                let attempt = Attempt(
-                    index: startedAttempts - 1,
-                    elapsed: start.duration(to: clock.now),
-                )
+                guard startedAttempts < maxAttempts, !Task.isCancelled else { return }
                 let wait = delay.duration(for: attempt)
-                if wait == .zero {
-                    guard launchAttempt(in: &group) else { return }
-                    continue
-                }
+                if wait == .zero { continue }
 
-                timerGeneration += 1
-                let expectedGeneration = timerGeneration
+                // An early failure can launch this index before the timer fires.
+                let nextIndex = startedAttempts
                 let deadline = clock.now.advanced(by: wait)
                 _ = group.addTaskUnlessCancelled {
                     do {
                         try Task.checkCancellation()
                         try await clock.sleep(until: deadline, tolerance: nil)
-                        return .launchNext(generation: expectedGeneration)
+                        return .timer(nextIndex: nextIndex, result: .success(()))
                     } catch {
-                        return .timerFailed(generation: expectedGeneration, error: error)
+                        return .timer(nextIndex: nextIndex, result: .failure(error))
                     }
                 }
                 return
@@ -99,9 +106,7 @@ public func withHedging<R: Sendable, C: Clock<Duration>>(
             group.cancelAll()
         }
 
-        guard launchAttempt(in: &group) else { return .failure(CancellationError()) }
-        scheduleNextHedgeIfNeeded(in: &group)
-
+        launchAttempts(in: &group)
         while let event = await group.next() {
             if Task.isCancelled {
                 return .failure(CancellationError())
@@ -120,22 +125,12 @@ public func withHedging<R: Sendable, C: Clock<Duration>>(
                 guard inFlightAttempts == 0 else { continue }
                 guard startedAttempts < maxAttempts else { return .failure(error) }
 
-                // Invalidate any pending delay timer and launch the next attempt immediately.
-                timerGeneration += 1
-                guard launchAttempt(in: &group) else { return .failure(CancellationError()) }
-                scheduleNextHedgeIfNeeded(in: &group)
-
-            case .launchNext(let generation):
-                guard generation == timerGeneration, startedAttempts < maxAttempts else {
-                    continue
-                }
-                guard launchAttempt(in: &group) else { return .failure(CancellationError()) }
-                scheduleNextHedgeIfNeeded(in: &group)
-
-            case .timerFailed(let generation, let error):
-                guard generation == timerGeneration else { continue }
-                return .failure(error)
+            case .timer(let nextIndex, let result):
+                guard nextIndex == startedAttempts else { continue }
+                if case .failure(let error) = result { return .failure(error) }
             }
+
+            launchAttempts(in: &group)
         }
 
         return .failure(CancellationError())
