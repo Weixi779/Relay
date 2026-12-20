@@ -120,7 +120,7 @@ struct KeepLatestTests {
             try await withThrowingTaskGroup(of: Bool.self) { group in
                 defer { release.continuation.finish() }
                 for _ in 0..<32 {
-                    group.addTask {
+                    group.addTask { @Sendable in
                         try await saves.run {
                             let count = active.withLock {
                                 $0 += 1

@@ -203,7 +203,7 @@ struct ConcurrencyLimiterTests {
             let gate = Task { for await _ in release.stream {} }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 for _ in 0..<32 {
-                    group.addTask {
+                    group.addTask { @Sendable in
                         do {
                             try await limiter.withPermit {
                                 let count = active.withLock {

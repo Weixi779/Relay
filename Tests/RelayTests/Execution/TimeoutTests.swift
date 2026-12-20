@@ -47,7 +47,7 @@ struct TimeoutTests {
         let operationCancelled = Mutex(false)
 
         let task = Task {
-            try await withTimeout(after: .seconds(3), clock: clock) {
+            try await withTimeout(after: .seconds(3), clock: clock) { @Sendable in
                 try await withTaskCancellationHandler {
                     try await clock.sleep(for: .seconds(60))
                     return "late"
@@ -138,16 +138,16 @@ struct TimeoutTests {
         let ran = Mutex(false)
 
         await #expect(throws: TimeoutError(duration: .zero)) {
-            _ = try await withTimeout(after: .zero, clock: clock) {
+            _ = try await withTimeout(after: .zero, clock: clock) { @Sendable in
                 ran.withLock { $0 = true }
                 return "should-not-run"
             }
         }
         #expect(!ran.withLock { $0 })
 
-        let preCancelled = Task {
+        let preCancelled = Task { @Sendable in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try await withTimeout(after: .zero, clock: clock) {
+            return try await withTimeout(after: .zero, clock: clock) { @Sendable in
                 ran.withLock { $0 = true }
                 return "should-not-run"
             }
@@ -211,7 +211,7 @@ struct TimeoutTests {
 
         let task = Task {
             try await withRetry(attempts: .max(3), backoff: .none, clock: clock) {
-                try await withTimeout(after: .seconds(2), clock: clock) {
+                try await withTimeout(after: .seconds(2), clock: clock) { @Sendable in
                     let current = attempts.withLock { count -> Int in
                         count += 1
                         return count
@@ -268,7 +268,7 @@ struct TimeoutTests {
                 clock: clock,
                 shouldRetry: { error, _ in error is TimeoutError },
             ) { () async throws -> RetryResult<String> in
-                let value = try await withTimeout(after: .seconds(2), clock: clock) {
+                let value = try await withTimeout(after: .seconds(2), clock: clock) { @Sendable in
                     let current = attempts.withLock { count -> Int in
                         count += 1
                         return count

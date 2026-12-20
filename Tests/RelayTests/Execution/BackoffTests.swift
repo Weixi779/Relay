@@ -38,8 +38,9 @@ struct BackoffTests {
     @Test
     func exponentialBackoffSaturatesOnHugeAttemptWithoutCrashingOrDroppingToZero() {
         let uncapped = Backoff.exponential(initial: .seconds(1), multiplier: 2.0)
+        let expectedLimit = Duration.seconds(1_000_000_000_000_000 as Int64)
         for attempt in [63, 100, 1024, 10_000] {
-            #expect(uncapped.duration(at: attempt) == maxSafeBackoffDuration)
+            #expect(uncapped.duration(at: attempt) == expectedLimit)
         }
 
         let capped = Backoff
@@ -88,7 +89,8 @@ struct BackoffTests {
 
     @Test
     func chainedJitterUsesTheCallersGeneratorInOrder() {
-        var generator = FixedRandomNumberGenerator([.max / 3, .max / 5, .max / 7, .max / 11, 0])
+        let values: [UInt64] = [.max / 3, .max / 5, .max / 7, .max / 11, 0]
+        var generator = FixedRandomNumberGenerator(values)
         var reference = generator
         let plan = Backoff.constant(.seconds(8)).jitter(.equal).jitter(.full)
 

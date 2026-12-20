@@ -58,7 +58,7 @@ struct TestSchedulerTests {
                     record("A", clock)
                     if attempts == 2 {
                         await withTaskGroup(of: Void.self) { group in
-                            group.addTask { record("child", clock) }
+                            group.addTask { @Sendable in record("child", clock) }
                         }
                     }
                     if attempts < 3 { throw Failure.transient }
