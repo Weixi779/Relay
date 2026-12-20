@@ -93,6 +93,25 @@ struct DroppableTests {
     }
 
     @Test
+    func preservesTypedErrors() async {
+        func fail() async throws(Failure) { throw .expected }
+
+        do throws(Failure) {
+            try await Droppable().run(fail)
+            Issue.record("Expected the operation to throw")
+        } catch {
+            #expect(error == .expected)
+        }
+
+        do throws(Failure) {
+            try await KeyedDroppable<Int>().run(for: 1, fail)
+            Issue.record("Expected the keyed operation to throw")
+        } catch {
+            #expect(error == .expected)
+        }
+    }
+
+    @Test
     func alreadyCancelledCallerCanRunWithoutCheckingCancellation() async {
         let submission = Droppable()
         let task = Task {
