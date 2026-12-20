@@ -91,15 +91,38 @@ struct RetryTests {
     }
 
     @Test
-    func retriesExhaustAttemptLimit() async {
-        var attempts = 0
+    func singleAttemptSkipsDecisionOnFailure() async {
         await #expect(throws: SampleError.transient) {
-            try await withRetry(attempts: .max(2)) {
-                attempts += 1
+            try await withRetry(
+                attempts: .max(1),
+                decision: { _, _ in
+                    Issue.record("No attempts remain for a retry")
+                    return .stop
+                },
+            ) {
                 throw SampleError.transient
             }
         }
+    }
+
+    @Test
+    func shouldRetrySkipsTheFinalFailure() async {
+        var attempts = 0
+        var decisions: [Int] = []
+        await #expect(throws: SampleError.terminal) {
+            try await withRetry(
+                attempts: .max(2),
+                shouldRetry: { _, attempt in
+                    decisions.append(attempt.index)
+                    return true
+                },
+            ) {
+                attempts += 1
+                throw attempts == 1 ? SampleError.transient : SampleError.terminal
+            }
+        }
         #expect(attempts == 2)
+        #expect(decisions == [0])
     }
 
     @Test
@@ -231,44 +254,25 @@ struct RetryTests {
         #expect(attempts == 1)
     }
 
-    @Test
-    func cancellationInsideAsyncDecisionPropagatesEvenWhenExhaustedOrStopped() async throws {
-        let exhaustedClock = TestClock()
-        let exhaustedTask = Task {
+    @Test(arguments: [RetryDecision.stop, .retry(backoff: .none)])
+    func cancellationInsideAsyncDecisionPropagates(_ decision: RetryDecision) async throws {
+        let clock = TestClock()
+        let task = Task {
             try await withRetry(
-                attempts: .max(1),
+                attempts: .max(2),
                 decision: { _, _ in
-                    _ = try? await exhaustedClock.sleep(for: .seconds(1))
-                    return .retry(backoff: .none)
+                    try? await clock.sleep(for: .seconds(1))
+                    return decision
                 },
             ) {
                 throw SampleError.transient
             }
         }
-        try await exhaustedClock.waitForSleepCount(1)
-        exhaustedTask.cancel()
+        try await clock.waitForSleepCount(1)
+        task.cancel()
 
         await #expect(throws: CancellationError.self) {
-            try await exhaustedTask.value
-        }
-
-        let stopClock = TestClock()
-        let stopTask = Task {
-            try await withRetry(
-                attempts: .max(3),
-                decision: { _, _ in
-                    _ = try? await stopClock.sleep(for: .seconds(1))
-                    return .stop
-                },
-            ) {
-                throw SampleError.transient
-            }
-        }
-        try await stopClock.waitForSleepCount(1)
-        stopTask.cancel()
-
-        await #expect(throws: CancellationError.self) {
-            try await stopTask.value
+            try await task.value
         }
     }
 

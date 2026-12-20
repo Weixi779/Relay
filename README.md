@@ -55,7 +55,7 @@ func load<Value: Sendable>(
 }
 ```
 
-The default allows three attempts including the first. Ordinary errors are retried by default and cancellation propagates. With time remaining, even the final failure can invoke the decision closure.
+The default allows three attempts including the first. Ordinary errors are retried by default and cancellation propagates. If either the attempt limit or the elapsed-time limit has been reached when an operation fails, Relay rethrows the error without calling `decision` or `shouldRetry`.
 
 The `elapsed` budget limits subsequent retries. An attempt in progress can succeed after it expires. Wrap `withRetry` in `withTimeout` to time out the entire session.
 

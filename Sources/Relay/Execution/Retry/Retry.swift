@@ -72,7 +72,7 @@ public struct RetryExhaustedError: Error, Equatable, Hashable, Sendable {
 ///   - elapsed: Budget for starting further attempts. An in-progress attempt can succeed after this budget expires.
 ///   - backoff: Default backoff plan used when `operation` returns `.retry` without an override.
 ///   - clock: Clock used to measure elapsed time and sleep between attempts.
-///   - decision: Async error policy. While time remains it can run even on the last allowed attempt.
+///   - decision: Called on failure only while both the attempt and elapsed-time budgets allow another attempt.
 ///   - operation: Async operation returning `.done(value)` to finish or `.retry` to continue.
 /// - Returns: The final value extracted from `.done(value)`.
 /// - Throws: `CancellationError` if cancelled, `RetryExhaustedError` when limits are reached after
@@ -116,6 +116,13 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
             return value
 
         case .success(.retry(let overrideBackoff)):
+            guard attempts.allowsNextAttempt(afterAttemptAt: attemptIndex) else {
+                throw RetryExhaustedError(
+                    reason: .attemptsExhausted,
+                    attempts: attemptIndex + 1,
+                    elapsed: start.duration(to: clock.now),
+                )
+            }
             nextBackoff = overrideBackoff ?? backoff
             attempt = Attempt(
                 index: attemptIndex,
@@ -124,6 +131,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
             underlyingError = nil
 
         case .failure(let error):
+            guard attempts.allowsNextAttempt(afterAttemptAt: attemptIndex) else { throw error }
             let currentElapsed = start.duration(to: clock.now)
             if elapsed.isReached(by: currentElapsed) {
                 throw error
@@ -144,14 +152,6 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
                 nextBackoff = errorBackoff
                 underlyingError = error
             }
-        }
-
-        guard attempts.allowsNextAttempt(afterAttemptAt: attemptIndex) else {
-            throw underlyingError ?? RetryExhaustedError(
-                reason: .attemptsExhausted,
-                attempts: attemptIndex + 1,
-                elapsed: start.duration(to: clock.now),
-            )
         }
 
         let elapsedBeforeBackoff = start.duration(to: clock.now)
@@ -195,6 +195,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 }
 
 /// Convenience overload for `RetryResult`-based polling/retry flows with a default backoff and error predicate.
+/// A failure that exhausts either budget is rethrown without calling `shouldRetry`.
 public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
@@ -216,6 +217,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 }
 
 /// Execute an async operation with error-based retry logic, inheriting the caller's actor isolation.
+/// A failure that exhausts either budget is rethrown without calling `decision`.
 public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
@@ -234,6 +236,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 }
 
 /// Convenience overload for error-based retry flows with a fixed backoff plan and predicate.
+/// A failure that exhausts either budget is rethrown without calling `shouldRetry`.
 public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
