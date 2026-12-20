@@ -20,10 +20,11 @@ public struct Latest: Sendable {
     /// Invalidates earlier tickets and returns a ticket for the new input.
     /// Issue synchronously when the input arrives to preserve input order.
     public func issue() -> Ticket {
-        let id = owner.state.advance()
-        // Read through owner again so it stays alive until after advance().
-        // Owner.deinit must invalidate this generation after we issue it.
-        return Ticket(state: owner.state, id: id)
+        // Owner.deinit advances the same counter and must run after issuance.
+        defer { extendLifetime(owner) }
+
+        let state = owner.state
+        return Ticket(state: state, id: state.advance())
     }
 
     /// Invalidates outstanding tickets without starting or cancelling any work.

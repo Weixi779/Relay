@@ -6,6 +6,7 @@
 //  Copyright © 2026 Relay. All rights reserved.
 //
 
+import Synchronization
 import Testing
 @testable import Relay
 
@@ -105,6 +106,51 @@ struct KeepLatestTests {
         release.continuation.finish()
         await #expect(throws: CancellationError.self) { try await owner.value }
         #expect(try await pending.value)
+    }
+
+    @Test
+    func concurrentCancellationPreservesExclusiveAccess() async throws {
+        let saves = KeepLatest()
+        let active = Mutex(0)
+
+        for cancelBeforeRelease in [true, false] {
+            let entered = AsyncStream<Never>.makeStream()
+            let release = AsyncStream<Never>.makeStream()
+            let gate = Task { for await _ in release.stream {} }
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                defer { release.continuation.finish() }
+                for _ in 0..<32 {
+                    group.addTask {
+                        try await saves.run {
+                            let count = active.withLock {
+                                $0 += 1
+                                return $0
+                            }
+                            defer { active.withLock { $0 -= 1 } }
+                            #expect(count == 1)
+                            entered.continuation.finish()
+                            await gate.value
+                            try Task.checkCancellation()
+                        }
+                    }
+                }
+
+                // While the owner is blocked, only a replaced waiter can finish.
+                for await _ in entered.stream {}
+                let first = try await group.next()
+                #expect(first == false)
+                if cancelBeforeRelease { group.cancelAll() }
+                release.continuation.finish()
+                if !cancelBeforeRelease { group.cancelAll() }
+
+                do {
+                    try await group.waitForAll()
+                    if cancelBeforeRelease { Issue.record("The blocked owner missed cancellation") }
+                } catch is CancellationError {}
+            }
+            #expect(active.withLock { $0 } == 0)
+            #expect(try await saves.run {})
+        }
     }
 
     @Test
