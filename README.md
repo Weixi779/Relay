@@ -1,17 +1,60 @@
-# Relay
+<p align="center">
+  <img src="Docs/Assets/relay.png" width="112" height="112" alt="">
+</p>
+<h1 align="center">Relay</h1>
 
-English · [简体中文](README-zh.md)
+English · [简体中文](README-zh.md) · [Upgrading from 1.0](#upgrading-from-10)
 
-Relay provides composable Swift primitives for retries, polling, timeouts, and hedging. Coordinate overlapping calls by limiting concurrency, sharing results, skipping duplicates, or keeping only the latest input or result. Relay uses no Foundation or external dependencies.
+Control retries, deadlines and overlapping work in Swift. Combine small functions around an `async` call, then test the same code with a virtual clock.
 
-Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
+Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+ · No external dependencies
+
+## Share a download
+
+Four views request the same image. Share one download and leave three permits for other images. Keep a single `ImageLoader` across views so their calls meet in the same group.
+
+```swift
+import Relay
+
+struct ImageLoader: Sendable {
+    private let images = KeyedCoalescer<String, [UInt8]>()
+    private let downloads = ConcurrencyLimiter(limit: 4)
+
+    func load(
+        id: String,
+        fetch: @escaping @Sendable (String) async throws -> [UInt8]
+    ) async throws -> [UInt8] {
+        try await images.run(for: id) {
+            try await downloads.withPermit {
+                try await fetch(id)
+            }
+        }
+    }
+}
+```
+
+Only the first closure runs for each ID. Cancelling one caller stops its wait. The download keeps running, and once it finishes the next call starts fresh. Include every input that changes the result in the key.
+
+## Choose by behavior
+
+| When… | Use |
+| --- | --- |
+| An attempt fails or a value is pending | [`withRetry`](Sources/Relay/Execution/Retry/Retry.swift) with [`Backoff`](Sources/Relay/Execution/Backoff/Backoff.swift) |
+| An operation has a deadline | [`withTimeout`](Sources/Relay/Execution/Timeout.swift) |
+| A slow read can race another replica | [`withHedging`](Sources/Relay/Execution/Hedging.swift) |
+| All permits are busy and callers should wait | [`ConcurrencyLimiter`](Sources/Relay/Coordination/ConcurrencyLimiter.swift) |
+| Callers want the same in-flight result | [`Coalescer` · `KeyedCoalescer`](Sources/Relay/Coordination/Coalescer.swift) |
+| A duplicate tap should be ignored | [`Droppable` · `KeyedDroppable`](Sources/Relay/Coordination/Droppable.swift) |
+| Only the newest pending save should run next | [`KeepLatest`](Sources/Relay/Coordination/KeepLatest.swift) |
+| Only the latest search may update the UI | [`Latest`](Sources/Relay/Coordination/Latest.swift) |
+| A test needs to skip real delays | [`withTestClock` · `withTestScheduler`](Sources/RelayTesting/TestScheduler.swift) |
 
 ## Installation
 
 Add the dependency to your SwiftPM manifest. The repository is still named Resilience.
 
 ```swift
-.package(url: "https://github.com/Weixi779/Resilience.git", branch: "main")
+.package(url: "https://github.com/Weixi779/Resilience.git", from: "2.0.0")
 ```
 
 Use the first product in the app target and both in tests that use the virtual clock.
@@ -21,21 +64,7 @@ Use the first product in the app target and both in tests that use the virtual c
 .product(name: "RelayTesting", package: "Resilience"),
 ```
 
-## Backoff
-
-The first attempt has index 0. Modifiers run in order, so the cap applies after jitter here.
-
-```swift
-import Relay
-
-let delay = Backoff.exponential(initial: .milliseconds(200))
-    .jitter(.full)
-    .max(.seconds(3))
-
-let next = delay.duration(for: Attempt(index: 1, elapsed: .milliseconds(350)))
-```
-
-Custom policies can read `attempt.index` and `attempt.elapsed`. Pass a seeded generator to `duration(at:using:)` to reproduce a jitter sequence.
+Import `Relay` in the examples below. The library uses the Swift standard library and `Synchronization`. `RelayTesting` also uses `Dispatch`. Neither product requires Foundation.
 
 ## Retry and timeout
 
@@ -60,6 +89,21 @@ func load<Value: Sendable>(
 The default allows three attempts including the first. Ordinary errors are retried by default and cancellation propagates. If either the attempt limit or the elapsed-time limit has been reached when an operation fails, Relay rethrows the error without calling `decision` or `shouldRetry`.
 
 The `elapsed` budget limits subsequent retries. An attempt in progress can succeed after it expires. Wrap `withRetry` in `withTimeout` to time out the entire session.
+
+## Backoff
+
+The first attempt has index 0. Modifiers run in order, so the cap applies after jitter here.
+
+```swift
+func nextDelay(for attempt: Attempt) -> Duration {
+    Backoff.exponential(initial: .milliseconds(200))
+        .jitter(.full)
+        .max(.seconds(3))
+        .duration(for: attempt)
+}
+```
+
+Custom policies can read `attempt.index` and `attempt.elapsed`. Pass a seeded generator to `duration(at:using:)` to reproduce a jitter sequence.
 
 ## Polling
 
@@ -92,16 +136,6 @@ Exhaustion rethrows the operation error or throws `RetryExhaustedError` if the v
 
 Use only for idempotent work. Stagger overlapping attempts and take the first successful result.
 
-```swift
-func hedge<Value: Sendable>(
-    _ fetch: @escaping @Sendable () async throws -> Value
-) async throws -> Value {
-    try await withHedging(delay: .constant(.milliseconds(150))) {
-        try await fetch()
-    }
-}
-```
-
 Each attempt can use a different mirror. The group assigns a zero-based `attempt.index` and records `attempt.elapsed` since the session began before adding each child. Children may run in a different order.
 
 ```swift
@@ -120,68 +154,42 @@ func fetchFromMirrors<Value: Sendable>(
 
 `withTimeout` and `withHedging` require `Sendable` results. Both wait for cancelled children to exit. Work that ignores cancellation can delay return.
 
-## Concurrency limits
+## Sharing work and permits
 
-Copies of the same limiter share the four download permits. Creating a new limiter gives it an independent pool. Each operation runs in its caller's isolation domain.
+All coordination handles are structs. Copies share state. Create a new instance for an independent pool, account or draft.
 
-```swift
-let downloads = ConcurrencyLimiter(limit: 4)
+In the image loader above, the limiter reserves permits in registration order. With several free permits, tasks may resume in a different order. Cancelling a waiter releases its reservation. Running work holds its permit until it returns or throws. Set `limit: 1` to run one operation at a time.
 
-nonisolated(nonsending) func download<Value: ~Copyable>(
-    _ fetch: () async throws -> Value
-) async throws -> Value {
-    try await downloads.withPermit(fetch)
-}
-```
-
-Waiters receive permits in registration order. When several permits become available, tasks can resume in a different order. Cancelling a waiter throws `CancellationError` and passes any reservation on. A running operation holds its permit until it returns or throws, even after cancellation.
-
-## Coalescing requests
-
-Share one `Coalescer` per account to let overlapping calls share a token refresh. Only the first caller's closure runs. Everyone still waiting receives the same value or error. The next call after completion starts a new refresh.
+For a single account, keep one `Coalescer` for token refreshes. A caller can join an ongoing refresh even after all previous callers have left.
 
 ```swift
-let refreshes = Coalescer<String>()
+struct Account {
+    private let refreshes = Coalescer<String>()
 
-// In each request that needs a fresh token
-let token = try await refreshes.run {
-    try await client.refreshToken()
-}
-```
-
-Cancelling a caller withdraws it from the wait. The refresh keeps running even if everyone leaves, so a new caller can still join it. Once the result has been assigned to a caller, cancellation cannot replace it.
-
-Use `KeyedCoalescer` to share downloads by image ID. Choose a key that identifies requests that can share the same result. Acquire the permit inside `run` so callers waiting for the same image share one permit.
-
-```swift
-let images = KeyedCoalescer<ImageID, Data>()
-let downloads = ConcurrencyLimiter(limit: 4)
-
-let data = try await images.run(for: imageID) {
-    try await downloads.withPermit {
-        try await client.download(url)
+    func token(refresh: @escaping @Sendable () async throws -> String) async throws -> String {
+        try await refreshes.run(refresh)
     }
 }
 ```
 
-Different keys can run concurrently. Completion removes the key, so a later call starts fresh. Both coalescers are structs. Copies share in-flight work, and each new initialization creates an independent coalescer.
+Once the coalescer assigns a result to a caller, cancellation cannot replace it. Avoid awaiting a recursive call to the same group or key. It would wait for its own result.
 
 ## Skipping overlapping calls
 
 Use `Droppable` to ignore repeated taps while a submission is in progress. Use `KeyedDroppable` to skip repeated taps on the same comment while allowing other comments to load.
 
 ```swift
-let submission = Droppable()
-let expansion = KeyedDroppable<Comment.ID>()
+struct Actions {
+    let submission = Droppable()
+    let expansion = KeyedDroppable<Int>()
 
-// In the submit handler
-let performed = try await submission.run {
-    try await submitOrder()
-}
+    func submit(_ send: () async throws -> Void) async throws -> Bool {
+        try await submission.run(send)
+    }
 
-// In the comment handler
-await expansion.run(for: comment.id) {
-    await loadReplies(for: comment)
+    func expand(commentID: Int, load: () async -> Void) async -> Bool {
+        await expansion.run(for: commentID, load)
+    }
 }
 ```
 
@@ -192,11 +200,12 @@ Keep these handles across taps. Copies share the running state. An overlapping c
 Share a `KeepLatest` per draft. While A is saving, B waits. If C arrives before B claims the slot, B returns `false` and C takes its place. A runs to completion. The order is determined when calls register inside `run`, which can differ from the order in which tasks were created.
 
 ```swift
-let saves = KeepLatest()
+struct Draft {
+    let saves = KeepLatest()
 
-// In each save request
-let saved = try await saves.run {
-    try await repository.save(draft)
+    func save(_ text: String, write: (String) async throws -> Void) async throws -> Bool {
+        try await saves.run { try await write(text) }
+    }
 }
 ```
 
@@ -259,4 +268,18 @@ import Testing
 
 For requests sharing a clock, register operations synchronously with `scheduler.addTask` inside `withTestScheduler`. Each time the controlled queue drains, the scheduler wakes the earliest sleeper. It cannot guarantee the order of work on `MainActor`, external I/O, or independent tasks.
 
-[Roadmap](ROADMAP.md) · [Apache License 2.0](LICENSE)
+## Upgrading from 1.0
+
+The repository URL stays the same. Change the SwiftPM product and `import Resilience` to `Relay`. Check your deployment targets before upgrading.
+
+| Resilience 1.0 | Relay 2.0 |
+| --- | --- |
+| `retry(config:operation:decision:)` | `withRetry` takes `attempts` and `elapsed` directly. The operation comes last. |
+| `poll` with `PollConfig` | Use `withRetry` and `RetryResult`. Pass `attempts: .unlimited` to retain the former polling default. |
+| `AttemptContext.attemptIndex` | `Attempt.index` still starts at zero. |
+| `.retry(backoff: plan)` | Use `.retryWith(plan)` for one retry or `.retry` for the default. |
+| `BackoffTransform` returning `nil` to stop | Use `.custom` or `.map` for delays. Move stopping rules to the retry decision or budget. |
+
+The decision closure now runs only while the attempt and elapsed budgets allow another try. A pending value at exhaustion throws `RetryExhaustedError`.
+
+[2.0.0](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Apache License 2.0](LICENSE)

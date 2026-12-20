@@ -12,19 +12,20 @@ Swift 负责并发执行。Relay 提供可独立使用、按需组合的异步�
 
 ## 能力与进度
 
-`Relay` 按能力组织源码，`RelayTesting` 单独提供测试工具。目录按实现进度创建。
+2.0 的执行控制、并发协调与虚拟时间测试均已实现。使用示例见[中文说明](README-zh.md)，从 1.0 升级时请先读[版本变更](CHANGELOG.md)。
 
 | 目录 | 问题 | 进度 |
 | --- | --- | --- |
-| [Execution](Sources/Relay/Execution) | 一次调用怎样重试、竞速或超时？ | Phase 1、2 已完成 |
-| [Coordination](#coordination) | 多个调用重叠时，谁能执行，谁还需要结果？ | 已实现并发限制、请求合并、防重入、等待者替换和结果有效性判断 |
+| [Execution](Sources/Relay/Execution) | 一次调用怎样重试、轮询、竞速或超时？ | 已完成 |
+| [Coordination](#coordination) | 多个调用重叠时，谁能执行，谁还需要结果？ | 五类原语均已完成 |
+| [RelayTesting](Sources/RelayTesting) | 如何跳过真实等待，验证重试时间和并发顺序？ | 已完成 |
 
 ## Phase 1：执行与重试
 
 - [x] 建立 Swift 6.2+ 的 Relay 和 RelayTesting 两个产品。
 - [x] 用 `Attempt(index:elapsed:)` 描述尝试序号和已用时间。Backoff 通过普通函数组合延迟策略，支持饱和运算、范围限制与可注入随机源的 jitter。
 - [x] 用 `withRetry` 统一错误重试与值轮询，保留调用方隔离域。四个重载均支持不可复制的结果。`RetryDecision` 与 `RetryResult` 都能沿用默认退避或单次覆盖。覆盖非 Sendable 结果、异步决策、取消与重试预算。
-- [x] 提供可手动推进时间的 `RelayTesting.TestClock` 初版。
+- [x] 建立 `RelayTesting.TestClock`。2.0 对外通过测试作用域自动推进时间，手动推进仅用于库内测试。
 
 ## Phase 2：结构化竞速
 

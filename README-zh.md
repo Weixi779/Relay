@@ -1,17 +1,60 @@
-# Relay
+<p align="center">
+  <img src="Docs/Assets/relay.png" width="112" height="112" alt="">
+</p>
+<h1 align="center">Relay</h1>
 
-[English](README.md) · 简体中文
+[English](README.md) · 简体中文 · [从 1.0 迁移](#从-10-迁移)
 
-Relay 为 Swift 提供可组合的重试、轮询、超时和对冲原语。多个调用重叠时，可以限制并发数、共享结果、跳过重复调用，或只保留最新的待执行请求或结果。Relay 无需 Foundation 或外部依赖。
+为 Swift 异步调用设置重试和超时，协调同时到来的请求，再用虚拟时钟测试同一段代码。
 
-Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
+Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+ · 零外部依赖
+
+## 四个视图请求同一张图
+
+让四个视图共用一个 `ImageLoader`。先按图片 ID 合并，再申请下载名额。四个重叠的请求只下载一次，另外三张图仍可同时下载。
+
+```swift
+import Relay
+
+struct ImageLoader: Sendable {
+    private let images = KeyedCoalescer<String, [UInt8]>()
+    private let downloads = ConcurrencyLimiter(limit: 4)
+
+    func load(
+        id: String,
+        fetch: @escaping @Sendable (String) async throws -> [UInt8]
+    ) async throws -> [UInt8] {
+        try await images.run(for: id) {
+            try await downloads.withPermit {
+                try await fetch(id)
+            }
+        }
+    }
+}
+```
+
+同一个 ID 只执行第一个调用方的闭包。取消某个调用方只会结束它的等待，下载仍会继续。下载完成后再调用会重新发起请求。影响结果的参数都应纳入 key。
+
+## 按场景选择
+
+| 遇到的问题 | 使用的原语 |
+| --- | --- |
+| 操作失败，或轮询的值还没就绪 | [`withRetry`](Sources/Relay/Execution/Retry/Retry.swift) 和 [`Backoff`](Sources/Relay/Execution/Backoff/Backoff.swift) |
+| 一次操作需要限时 | [`withTimeout`](Sources/Relay/Execution/Timeout.swift) |
+| 主镜像太慢，可以让备用镜像一起竞速 | [`withHedging`](Sources/Relay/Execution/Hedging.swift) |
+| 名额已满，后来的请求排队等待 | [`ConcurrencyLimiter`](Sources/Relay/Coordination/ConcurrencyLimiter.swift) |
+| 多个请求共享同一次执行的结果 | [`Coalescer` · `KeyedCoalescer`](Sources/Relay/Coordination/Coalescer.swift) |
+| 提交期间忽略重复点击 | [`Droppable` · `KeyedDroppable`](Sources/Relay/Coordination/Droppable.swift) |
+| 当前保存结束后，只保存最新的待写入草稿 | [`KeepLatest`](Sources/Relay/Coordination/KeepLatest.swift) |
+| 只有最新搜索的结果可以更新界面 | [`Latest`](Sources/Relay/Coordination/Latest.swift) |
+| 测试中跳过真实等待时间 | [`withTestClock` · `withTestScheduler`](Sources/RelayTesting/TestScheduler.swift) |
 
 ## 安装
 
 在 SwiftPM 依赖中添加仓库。仓库名仍为 Resilience。
 
 ```swift
-.package(url: "https://github.com/Weixi779/Resilience.git", branch: "main")
+.package(url: "https://github.com/Weixi779/Resilience.git", from: "2.0.0")
 ```
 
 应用 target 使用第一项，使用虚拟时钟的测试 target 添加两项。
@@ -21,21 +64,7 @@ Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 .product(name: "RelayTesting", package: "Resilience"),
 ```
 
-## Backoff
-
-第一次尝试的 index 为 0。修饰函数按书写顺序执行，下面的上限作用于抖动后的延迟。
-
-```swift
-import Relay
-
-let delay = Backoff.exponential(initial: .milliseconds(200))
-    .jitter(.full)
-    .max(.seconds(3))
-
-let next = delay.duration(for: Attempt(index: 1, elapsed: .milliseconds(350)))
-```
-
-自定义策略可以读取 `attempt.index` 和 `attempt.elapsed`。用 `duration(at:using:)` 传入固定种子的生成器可复现抖动序列。
+以下示例默认导入 `Relay`。主库使用 Swift 标准库和 `Synchronization`，`RelayTesting` 额外使用 `Dispatch`。两个产品都无需 Foundation。
 
 ## 重试与超时
 
@@ -60,6 +89,21 @@ func load<Value: Sendable>(
 默认最多执行三次，含首次尝试。普通错误默认重试，取消会穿透。操作失败时，如果尝试次数或时间预算已耗尽，Relay 直接抛出本次错误，跳过 `decision` 或 `shouldRetry`。
 
 `elapsed` 限制后续重试，已开始的尝试即使超过预算也能成功。要限制整个会话，将 `withTimeout` 放在 `withRetry` 外层。
+
+## Backoff
+
+第一次尝试的 index 为 0。修饰函数按书写顺序执行，下面的上限作用于抖动后的延迟。
+
+```swift
+func nextDelay(for attempt: Attempt) -> Duration {
+    Backoff.exponential(initial: .milliseconds(200))
+        .jitter(.full)
+        .max(.seconds(3))
+        .duration(for: attempt)
+}
+```
+
+自定义策略可以读取 `attempt.index` 和 `attempt.elapsed`。用 `duration(at:using:)` 传入固定种子的生成器可复现抖动序列。
 
 ## 轮询
 
@@ -92,16 +136,6 @@ func poll<Value: ~Copyable>(_ read: () async throws -> Value?) async throws -> V
 
 仅用于可重复执行的幂等操作。错开多次尝试，取第一个成功结果。
 
-```swift
-func hedge<Value: Sendable>(
-    _ fetch: @escaping @Sendable () async throws -> Value
-) async throws -> Value {
-    try await withHedging(delay: .constant(.milliseconds(150))) {
-        try await fetch()
-    }
-}
-```
-
 不同尝试可以访问不同的镜像。任务组在添加子任务前分配从 0 开始的 `attempt.index`，并用 `attempt.elapsed` 记录此时距会话开始的时间。子任务实际执行的顺序可能不同。
 
 ```swift
@@ -120,68 +154,42 @@ func fetchFromMirrors<Value: Sendable>(
 
 `withTimeout` 和 `withHedging` 都要求结果符合 `Sendable`。两者返回前都等待取消的子任务退出，操作不配合取消时可能延迟返回。
 
-## 限制并发数
+## 共享执行结果与名额
 
-同一个限流器的副本共享四个下载名额。重新初始化的限流器有自己独立的名额。每次下载都在调用方的隔离域内执行。
+协调原语都用结构体作为句柄。副本共享状态。不同的下载池、账号或草稿需要独立协调时，各自初始化一个实例。
 
-```swift
-let downloads = ConcurrencyLimiter(limit: 4)
+开头的图片下载示例按登记顺序预留名额。多个名额同时可用时，任务实际恢复的顺序可能不同。取消等待者会释放它的预留名额，运行中的操作则一直持有名额直到返回或抛错。将上限设为 `limit: 1` 即可串行执行。
 
-nonisolated(nonsending) func download<Value: ~Copyable>(
-    _ fetch: () async throws -> Value
-) async throws -> Value {
-    try await downloads.withPermit(fetch)
-}
-```
-
-等待者按登记顺序获得名额。多个名额同时归还时，任务实际恢复的顺序可能不同。等待期间取消会抛出 `CancellationError`，已预留的名额会转交给下一位等待者。正在运行的操作即使收到取消请求，也会持有名额直到返回或抛错。
-
-## 合并请求
-
-每个账号共享一个 `Coalescer`。刷新凭证期间，只有第一个调用方的闭包会执行，仍在等待的调用方共享同一个结果或错误。完成后再次调用会发起新的刷新。
+每个账号可以用一个 `Coalescer` 共享凭证刷新。即使之前的调用方全部退出，新的调用方仍能加入尚未完成的刷新。
 
 ```swift
-let refreshes = Coalescer<String>()
+struct Account {
+    private let refreshes = Coalescer<String>()
 
-// 每个需要新凭证的请求都从这里获取
-let token = try await refreshes.run {
-    try await client.refreshToken()
-}
-```
-
-取消只让当前调用方退出等待。即使所有人都已退出，刷新仍会继续，后来的调用方仍能加入。结果一旦分配给调用方，随后发生的取消就不会改变它。
-
-下载图片时，用 `KeyedCoalescer` 按图片标识合并请求。由业务决定哪些请求可以共享结果，给它们相同的 key。在 `run` 内申请名额，同一张图片的所有请求只占一个下载名额。
-
-```swift
-let images = KeyedCoalescer<ImageID, Data>()
-let downloads = ConcurrencyLimiter(limit: 4)
-
-let data = try await images.run(for: imageID) {
-    try await downloads.withPermit {
-        try await client.download(url)
+    func token(refresh: @escaping @Sendable () async throws -> String) async throws -> String {
+        try await refreshes.run(refresh)
     }
 }
 ```
 
-不同 key 可以并发执行。操作完成时移除对应的 key，下次调用会重新执行。两个合并器都是结构体，复制后仍共享进行中的工作，重新初始化才会得到独立的合并器。
+合并器一旦把结果分配给调用方，随后发生的取消就不会改变它。执行中的闭包如果再次等待同一个组或同一个 key，就会等到自己，造成死锁。
 
 ## 跳过重复调用
 
 用 `Droppable` 忽略订单提交期间的重复点击。用 `KeyedDroppable` 按评论 ID 防重入，加载评论 A 的回复时，再点 A 会跳过，点击 B 仍可立即加载。
 
 ```swift
-let submission = Droppable()
-let expansion = KeyedDroppable<Comment.ID>()
+struct Actions {
+    let submission = Droppable()
+    let expansion = KeyedDroppable<Int>()
 
-// 点击提交时
-let performed = try await submission.run {
-    try await submitOrder()
-}
+    func submit(_ send: () async throws -> Void) async throws -> Bool {
+        try await submission.run(send)
+    }
 
-// 点击展开评论时
-await expansion.run(for: comment.id) {
-    await loadReplies(for: comment)
+    func expand(commentID: Int, load: () async -> Void) async -> Bool {
+        await expansion.run(for: commentID, load)
+    }
 }
 ```
 
@@ -192,11 +200,12 @@ await expansion.run(for: comment.id) {
 每份草稿共享一个 `KeepLatest`。保存 A 时，B 进入等待。只要 B 还没领取执行权，C 就能替换 B，B 返回 `false`，A 继续执行。先后顺序以进入 `run` 后的登记为准，可能与创建任务的顺序不同。
 
 ```swift
-let saves = KeepLatest()
+struct Draft {
+    let saves = KeepLatest()
 
-// 每次请求保存时
-let saved = try await saves.run {
-    try await repository.save(draft)
+    func save(_ text: String, write: (String) async throws -> Void) async throws -> Bool {
+        try await saves.run { try await write(text) }
+    }
 }
 ```
 
@@ -259,4 +268,18 @@ import Testing
 
 多个请求共享时间时，用 `withTestScheduler` 同步调用 `scheduler.addTask` 登记操作。受控队列清空后，每次只唤醒一个最早到期的等待。跨到 `MainActor`、外部 I/O 或独立任务后，调度器无法保证这些工作的执行顺序。
 
-[Roadmap](ROADMAP.md) · [Apache License 2.0](LICENSE)
+## 从 1.0 迁移
+
+仓库地址保持不变。把 SwiftPM 产品换成 `Relay`，将 `import Resilience` 改成 `import Relay`。升级前先核对最低系统版本。
+
+| Resilience 1.0 | Relay 2.0 |
+| --- | --- |
+| `retry(config:operation:decision:)` | 调用 `withRetry` 时直接传入 `attempts` 和 `elapsed`，操作闭包放在最后。 |
+| `poll` 和 `PollConfig` | 用 `withRetry` 和 `RetryResult`。要保留原来默认不限次数的轮询行为，显式传入 `attempts: .unlimited`。 |
+| `AttemptContext.attemptIndex` | 改为 `Attempt.index`，仍从 0 开始。 |
+| `.retry(backoff: plan)` | 用 `.retryWith(plan)` 覆盖本次退避，或用 `.retry` 沿用默认策略。 |
+| `BackoffTransform` 返回 `nil` 停止 | 用 `.custom` 或 `.map` 计算延迟，停止条件放进重试决策或预算。 |
+
+次数或时间预算已耗尽时，操作失败后会跳过决策闭包。轮询的值仍未就绪且预算耗尽时，抛出 `RetryExhaustedError`。
+
+[2.0.0](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Apache License 2.0](LICENSE)
