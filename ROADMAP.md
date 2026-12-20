@@ -17,7 +17,7 @@ Swift 负责并发执行。Relay 提供可独立使用、按需组合的异步�
 | 目录 | 问题 | 进度 |
 | --- | --- | --- |
 | [Execution](Sources/Relay/Execution) | 一次调用怎样重试、竞速或超时？ | Phase 1、2 已完成 |
-| [Coordination](#coordination) | 多个调用同时到来时，哪些需要等待、合并或跳过？ | 已实现 `ConcurrencyLimiter`、`Coalescer`、`KeyedCoalescer`、`Droppable`、`KeyedDroppable` |
+| [Coordination](#coordination) | 多个调用重叠时，谁能执行，谁还需要结果？ | 已实现并发限制、请求合并、防重入、等待者替换和结果有效性判断 |
 
 ## Phase 1：执行与重试
 
@@ -174,7 +174,7 @@ func retriesRunInVirtualTime() async throws {
 
 多个独立的 `Task` 可以并发执行，同一个 `Task` 里依次 `await` 就能顺序执行。当调用方共享工作或资源时，**第一个调用还在执行，第二个调用来了怎么办？**
 
-下面三类原语都能单独使用，由调用方通过作用域嵌套决定组合顺序。
+下面五类原语可以独立使用。`KeepLatest` 在操作开始前决定谁能执行，`Latest` 让调用方在提交结果前判断结果是否仍然有效。
 
 ### 1. ConcurrencyLimiter · 限制并发数
 
@@ -210,9 +210,20 @@ func retriesRunInVirtualTime() async throws {
 - [x] 重复调用立即返回 `false`。闭包在调用方的隔离域内执行，成功后返回 `true`，错误原样抛出。调用方可以忽略返回值。
 - [x] 操作自行决定如何响应取消，直到返回或抛错才解除占用。
 
-### 后续探索
+### 4. KeepLatest · 只保留最新的等待者
 
-以下两种替换行为先由调用方管理任务和结果提交，再评估哪些状态值得由 Relay 提供。
+保存草稿 A 时，C 替换仍在等待的 B。即使 B 已经被唤醒，只要还没领取执行权，更新的请求仍可替换它。
 
-- **KeepLatest** 只替换等待中的输入。保存草稿 A 时，待写入的 B 被 C 替换。A 完成后，调用方取出 C 继续保存。
-- **Restartable** 在搜索词变化时请求取消旧任务并启动新查询。即使旧任务继续运行，页面也只接受最新查询的结果。
+[实现](Sources/Relay/Coordination/KeepLatest.swift) · [测试](Tests/RelayTests/Coordination/KeepLatestTests.swift)
+
+- [x] 第一次加锁登记先后顺序。每次登记都推进 generation，迟到的等待者无法覆盖新登记或领取新请求的执行权。
+- [x] 被替换的调用返回 `false`。等待期间观察到取消则抛出 `CancellationError`。正在执行的操作返回或抛错后才唤醒等待者。
+
+### 5. Latest · 判断结果是否仍然有效
+
+搜索词变化时同步签发 Ticket。旧请求即使更晚完成，页面也可以根据 `isCurrent` 跳过这次更新。原先设想的 Restartable 中，启动任务、请求取消和提交结果都由调用方负责。
+
+[实现](Sources/Relay/Coordination/Latest.swift) · [测试](Tests/RelayTests/Coordination/LatestTests.swift)
+
+- [x] 副本共享签发者。签发新 Ticket、主动撤销或最后一个句柄释放时，旧 Ticket 失效。
+- [x] Ticket 只持有共享计数器，读取时不会延长签发者的生命周期。调用方负责串行化签发、撤销、最终检查和写入。

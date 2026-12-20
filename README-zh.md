@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-Relay 为 Swift 提供可组合的重试、轮询、超时、对冲、并发限制、请求合并和防重入原语，无需 Foundation 或外部依赖。
+Relay 为 Swift 提供可组合的重试、轮询、超时和对冲原语。多个调用重叠时，可以限制并发数、共享结果、跳过重复调用，或只保留最新的待执行请求或结果。Relay 无需 Foundation 或外部依赖。
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -158,6 +158,49 @@ await expansion.run(for: comment.id) {
 ```
 
 多次点击复用同一个实例，副本也共享占用状态。重复调用立即返回 `false`。获得执行权后，闭包在调用方的隔离域内运行，成功返回 `true`，错误原样抛出。调用方可以忽略布尔值。闭包自行决定如何响应取消，直到返回或抛错才解除占用。
+
+## 只保留最新的等待者
+
+每份草稿共享一个 `KeepLatest`。保存 A 时，B 进入等待。只要 B 还没领取执行权，C 就能替换 B，B 返回 `false`，A 继续执行。先后顺序以进入 `run` 后的登记为准，可能与创建任务的顺序不同。
+
+```swift
+let saves = KeepLatest()
+
+// 每次请求保存时
+let saved = try await saves.run {
+    try await repository.save(draft)
+}
+```
+
+操作在调用方的任务和隔离域内执行，成功返回 `true`。等待期间取消会抛出 `CancellationError`。已开始的操作直到返回或抛错才交出执行权。在操作内等待同一个实例的嵌套调用可能死锁。
+
+## 判断结果是否仍然有效
+
+多个搜索可以同时进行时，用 `Latest` 判断当前页面是否还需要这次结果。收到输入就签发 Ticket，再创建任务，更新页面前检查 Ticket。
+
+```swift
+@MainActor
+final class SearchModel {
+    private let latest = Latest()
+    private(set) var results: [String] = []
+
+    func search(_ query: String, fetch: @escaping @Sendable (String) async -> [String]) {
+        let ticket = latest.issue()
+        Task { [weak self] in
+            let matches = await fetch(query)
+            guard ticket.isCurrent else { return }
+            self?.results = matches
+        }
+    }
+
+    func clear() {
+        latest.invalidate()
+        results = []
+    }
+}
+```
+
+副本共享签发者。签发新 Ticket、调用 `invalidate()` 或释放最后一个句柄都会让旧 Ticket 失效，已启动的任务仍可继续执行。`isCurrent` 只反映检查当下的状态。将签发、撤销、最终检查和写入放在同一个 Actor 上，检查与写入之间避免挂起或同步回调重入。
 
 ## 测试
 

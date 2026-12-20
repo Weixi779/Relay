@@ -2,7 +2,7 @@
 
 English · [简体中文](README-zh.md)
 
-Relay provides composable Swift primitives for retries, polling, timeouts, hedging, concurrency limits, coalescing requests, and skipping overlapping calls. It uses no Foundation or external dependencies.
+Relay provides composable Swift primitives for retries, polling, timeouts, and hedging. Coordinate overlapping calls by limiting concurrency, sharing results, skipping duplicates, or keeping only the latest input or result. Relay uses no Foundation or external dependencies.
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+
 
@@ -158,6 +158,49 @@ await expansion.run(for: comment.id) {
 ```
 
 Keep these handles across taps. Copies share the running state. An overlapping call returns `false` immediately. Otherwise, the operation runs in the caller's isolation domain and returns `true` on success. You can ignore the Boolean. The operation decides how to handle cancellation and keeps its place until it returns or throws. Errors propagate to the caller.
+
+## Keeping the latest pending call
+
+Share a `KeepLatest` per draft. While A is saving, B waits. If C arrives before B claims the slot, B returns `false` and C takes its place. A runs to completion. The order is determined when calls register inside `run`, which can differ from the order in which tasks were created.
+
+```swift
+let saves = KeepLatest()
+
+// In each save request
+let saved = try await saves.run {
+    try await repository.save(draft)
+}
+```
+
+The operation runs in the caller's task and isolation domain. Success returns `true`. Cancelling a waiter throws `CancellationError`. A running operation holds the slot until it returns or throws. Awaiting a nested call on the same handle can deadlock.
+
+## Checking whether a result is current
+
+Use `Latest` when searches can overlap. Issue a ticket as input arrives, before creating the task. Check it immediately before updating the UI.
+
+```swift
+@MainActor
+final class SearchModel {
+    private let latest = Latest()
+    private(set) var results: [String] = []
+
+    func search(_ query: String, fetch: @escaping @Sendable (String) async -> [String]) {
+        let ticket = latest.issue()
+        Task { [weak self] in
+            let matches = await fetch(query)
+            guard ticket.isCurrent else { return }
+            self?.results = matches
+        }
+    }
+
+    func clear() {
+        latest.invalidate()
+        results = []
+    }
+}
+```
+
+Copies share the same issuer. Issuing a new ticket, calling `invalidate()`, or releasing the last handle invalidates earlier tickets. Tasks keep running. `isCurrent` is a snapshot, so keep issuance, invalidation, and the final check and write on the same actor. Avoid suspension or reentrant callbacks between the check and the write.
 
 ## Testing
 
