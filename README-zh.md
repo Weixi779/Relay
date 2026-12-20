@@ -61,22 +61,30 @@ func load<Value: Sendable>(
 
 ## 轮询
 
-用 `.retry` 表达值尚未就绪。这里的读取错误直接抛出。
+普通重试和轮询都可以用 `shouldRetry` 判断是否重试，或用 `decision` 返回 `RetryDecision`。轮询用 `RetryResult` 表达读取进度。下面的例子在值尚未就绪时等待 1 秒，读取超时时等待 2 秒，其他错误直接抛出。
 
 ```swift
-func poll(_ read: () async throws -> String?) async throws -> String {
+func poll<Value: ~Copyable>(_ read: () async throws -> Value?) async throws -> Value {
     try await withRetry(
         attempts: .max(5),
         backoff: .constant(.seconds(1)),
-        shouldRetry: { _, _ in false }
-    ) { () async throws -> RetryResult<String> in
+        decision: { error, _ in
+            error is TimeoutError ? .retry(after: .seconds(2)) : .stop
+        }
+    ) { () async throws -> RetryResult<Value> in
         guard let value = try await read() else { return .retry }
         return .done(value)
     }
 }
 ```
 
-耗尽预算时，失败路径抛出原错误，仍在等待值的路径抛出 `RetryExhaustedError`。
+`RetryDecision` 和 `RetryResult` 共用同一套退避规则。
+
+- `.retry` 使用传给 `withRetry` 的 `backoff`，默认立即重试。
+- `.retryWith(plan)` 只覆盖本次退避。`.retryWith(.none)` 跳过本次等待，后续 `.retry` 仍使用默认策略。
+- `.retry(after: delay)` 为本次重试指定固定延迟。
+
+耗尽预算时，失败路径抛出原错误，仍在等待值的路径抛出 `RetryExhaustedError`。四个重载都能返回不可复制的值。操作可能执行多次，每次成功时都需要能交出结果的所有权。
 
 ## 对冲
 

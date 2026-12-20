@@ -51,6 +51,49 @@ private struct AutoAdvancingRetryClock: Clock {
 
 @Suite
 struct RetryTests {
+    private struct Token: ~Copyable, Sendable { let value: Int }
+
+    @Test
+    func errorRetriesRestoreDefaultBackoffAfterAnOverride() async throws {
+        let clock = AutoAdvancingRetryClock()
+        var starts: [Duration] = []
+        let token = try await withRetry(
+            attempts: .max(4),
+            backoff: .constant(.seconds(2)),
+            clock: clock,
+            decision: { _, attempt in
+                attempt.index == 1 ? .retryWith(.none) : .retry
+            },
+        ) {
+            starts.append(clock.now.offset)
+            if starts.count < 4 { throw SampleError.transient }
+            return Token(value: 42)
+        }
+        #expect(token.value == 42)
+        #expect(starts == [.zero, .seconds(2), .seconds(2), .seconds(4)])
+    }
+
+    @Test
+    func cancellationReleasesAnUndeliveredNoncopyableValueOnce() async throws {
+        struct Resource: ~Copyable {
+            let releases: NonSendableBox
+            deinit { releases.value += 1 }
+        }
+
+        let task = Task {
+            let releases = NonSendableBox(0)
+            do {
+                _ = try await withRetry {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return Resource(releases: releases)
+                }
+                Issue.record("Delivered a resource after cancellation")
+            } catch is CancellationError {}
+            return releases.value
+        }
+        #expect(try await task.value == 1)
+    }
+
     @Test
     func decisionReceivesTheFailedAttemptBeforeBackoff() async throws {
         let clock = AutoAdvancingRetryClock()
@@ -192,7 +235,7 @@ struct RetryTests {
                 clock: clock,
                 decision: { _, _ in
                     clock.advance(by: .seconds(2))
-                    return .retry(backoff: .none)
+                    return .retry
                 },
             ) {
                 attempts += 1
@@ -254,7 +297,7 @@ struct RetryTests {
         #expect(attempts == 1)
     }
 
-    @Test(arguments: [RetryDecision.stop, .retry(backoff: .none)])
+    @Test(arguments: [RetryDecision.stop, .retry, .retryWith(.none)])
     func cancellationInsideAsyncDecisionPropagates(_ decision: RetryDecision) async throws {
         let clock = TestClock()
         let task = Task {
@@ -307,7 +350,7 @@ struct RetryTests {
                 attempts: .max(5),
                 decision: { _, _ in
                     decisionCalls += 1
-                    return .retry(backoff: .none)
+                    return .retry
                 },
             ) {
                 operationCalls += 1
@@ -374,6 +417,44 @@ struct RetryTests {
     }
 
     // MARK: - RetryResult (Polling)
+
+    @Test
+    func decisionWithoutExplicitBackoffInfersThePolledValue() async throws {
+        var attempts = 0
+        // Leave the result type inferred to catch selection of the plain R overload.
+        let token = try await withRetry(decision: { _, _ in .retry }) { () async throws -> RetryResult<Token> in
+            attempts += 1
+            switch attempts {
+            case 1: return .retry
+            case 2: throw SampleError.transient
+            default: return .done(Token(value: 42))
+            }
+        }
+        #expect(attempts == 3)
+        #expect(token.value == 42)
+    }
+
+    @Test
+    func pollingAndErrorPredicateShareTheDefaultBackoff() async throws {
+        let clock = AutoAdvancingRetryClock()
+        var starts: [Duration] = []
+        let token = try await withRetry(
+            attempts: .max(4),
+            backoff: .constant(.seconds(2)),
+            clock: clock,
+            shouldRetry: { _, _ in true },
+        ) { () async throws -> RetryResult<Token> in
+            starts.append(clock.now.offset)
+            switch starts.count {
+            case 1: return .retryWith(.none)
+            case 2: throw SampleError.transient
+            case 3: return .retry
+            default: return .done(Token(value: 42))
+            }
+        }
+        #expect(token.value == 42)
+        #expect(starts == [.zero, .zero, .seconds(2), .seconds(4)])
+    }
 
     @Test
     func retryResultPollsUntilDoneWithoutThrowingFakeErrors() async throws {

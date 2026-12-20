@@ -61,22 +61,30 @@ The `elapsed` budget limits subsequent retries. An attempt in progress can succe
 
 ## Polling
 
-Return `.retry` while a value is pending. Read errors propagate immediately in this example.
+Both retry and polling accept a Boolean `shouldRetry` predicate or a `decision` closure returning `RetryDecision`. For polling, return a `RetryResult` from the operation. This example waits one second while the value is pending, waits two seconds after a timeout, and propagates other errors immediately.
 
 ```swift
-func poll(_ read: () async throws -> String?) async throws -> String {
+func poll<Value: ~Copyable>(_ read: () async throws -> Value?) async throws -> Value {
     try await withRetry(
         attempts: .max(5),
         backoff: .constant(.seconds(1)),
-        shouldRetry: { _, _ in false }
-    ) { () async throws -> RetryResult<String> in
+        decision: { error, _ in
+            error is TimeoutError ? .retry(after: .seconds(2)) : .stop
+        }
+    ) { () async throws -> RetryResult<Value> in
         guard let value = try await read() else { return .retry }
         return .done(value)
     }
 }
 ```
 
-Exhaustion rethrows the operation error or throws `RetryExhaustedError` if the value is still pending.
+`RetryDecision` and `RetryResult` share the same backoff rules.
+
+- `.retry` uses the `backoff` passed to `withRetry`, which defaults to no delay.
+- `.retryWith(plan)` overrides the backoff for one retry. Use `.retryWith(.none)` to skip this wait. The next `.retry` still uses the default plan.
+- `.retry(after: delay)` sets a fixed delay for one retry.
+
+Exhaustion rethrows the operation error or throws `RetryExhaustedError` if the value is still pending. All four overloads support noncopyable results. The operation can run more than once, so each successful invocation must be able to transfer ownership of its result.
 
 ## Hedging
 

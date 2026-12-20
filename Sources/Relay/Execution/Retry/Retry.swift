@@ -8,42 +8,40 @@
 
 /// Decision returned by a retry policy after an attempt throws an error.
 public enum RetryDecision: Sendable {
-    /// Retry after computing a delay from the given backoff plan.
-    case retry(backoff: Backoff)
     /// Stop retrying immediately and rethrow the error.
     case stop
+    /// Retry using the session's default backoff.
+    case retry
+    /// Override the backoff for this retry only. Use `.retryWith(.none)` to retry immediately.
+    case retryWith(Backoff)
 
-    /// Convenience factory for retrying after a fixed duration.
-    public static func retry(after delay: Duration) -> RetryDecision {
-        .retry(backoff: .constant(delay))
+    /// Retry after a fixed delay for this step only.
+    public static func retry(after delay: Duration) -> Self {
+        .retryWith(.constant(delay))
     }
 }
 
 /// Result returned by an attempt that distinguishes completion from a non-error retryable state.
 ///
 /// Use `RetryResult` when polling or waiting for a value to converge without throwing fake errors.
-public enum RetryResult<Value> {
-    /// The operation completed with its final value.
+public enum RetryResult<Value: ~Copyable>: ~Copyable {
+    /// Finish and transfer the value to the caller.
     case done(Value)
-    /// The operation reached a normal intermediate state and should be retried.
-    /// Pass a `Backoff` to override the session's default backoff for this step, or `nil` to use the default.
-    case retry(backoff: Backoff?)
-
     /// Retry using the session's default backoff.
-    public static var retry: RetryResult<Value> {
-        .retry(backoff: nil)
-    }
+    case retry
+    /// Override the backoff for this retry only. Use `.retryWith(.none)` to retry immediately.
+    case retryWith(Backoff)
 
-    /// Retry after a fixed delay, overriding the session's default backoff for this step.
-    public static func retry(after delay: Duration) -> RetryResult<Value> {
-        .retry(backoff: .constant(delay))
+    /// Retry after a fixed delay for this step only.
+    public static func retry(after delay: Duration) -> Self {
+        .retryWith(.constant(delay))
     }
 }
 
-extension RetryResult: Sendable where Value: Sendable {}
+extension RetryResult: Copyable where Value: Copyable {}
+extension RetryResult: Sendable where Value: Sendable & ~Copyable {}
 
-/// Error thrown when `withRetry` exhausts its attempt or elapsed-time budget after an attempt
-/// returned `RetryResult.retry` (so there is no underlying operation error to rethrow).
+/// The attempt or elapsed-time budget prevented another poll while the value was still pending.
 public struct RetryExhaustedError: Error, Equatable, Hashable, Sendable {
     public enum Reason: Equatable, Hashable, Sendable {
         case attemptsExhausted
@@ -70,14 +68,14 @@ public struct RetryExhaustedError: Error, Equatable, Hashable, Sendable {
 /// - Parameters:
 ///   - attempts: Maximum number of total attempts, including the initial attempt.
 ///   - elapsed: Budget for starting further attempts. An in-progress attempt can succeed after this budget expires.
-///   - backoff: Default backoff plan used when `operation` returns `.retry` without an override.
+///   - backoff: Default delay strategy when either `operation` or `decision` returns `.retry`.
 ///   - clock: Clock used to measure elapsed time and sleep between attempts.
 ///   - decision: Called on failure only while both the attempt and elapsed-time budgets allow another attempt.
-///   - operation: Async operation returning `.done(value)` to finish or `.retry` to continue.
-/// - Returns: The final value extracted from `.done(value)`.
-/// - Throws: `CancellationError` if cancelled, `RetryExhaustedError` when limits are reached after
-///   `.retry`, or the last error thrown by `operation` when stopped or exhausted on failure.
-public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
+///   - operation: Return `.done(value)` to finish. Use `.retry` or `.retryWith(_:)` to continue polling.
+/// - Returns: The final value, which can be noncopyable.
+/// - Throws: `CancellationError` if cancelled, `RetryExhaustedError` if the value is still pending
+///   at exhaustion, or the last operation error when stopped or exhausted on failure.
+public nonisolated(nonsending) func withRetry<R: ~Copyable, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
@@ -111,11 +109,17 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
         let attempt: Attempt
         let underlyingError: (any Error)?
 
-        switch attemptResult {
-        case .success(.done(let value)):
-            return value
+        switch consume attemptResult {
+        case .success(let result):
+            switch consume result {
+            case .done(let value):
+                return value
+            case .retry:
+                nextBackoff = backoff
+            case .retryWith(let override):
+                nextBackoff = override
+            }
 
-        case .success(.retry(let overrideBackoff)):
             guard attempts.allowsNextAttempt(afterAttemptAt: attemptIndex) else {
                 throw RetryExhaustedError(
                     reason: .attemptsExhausted,
@@ -123,7 +127,6 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
                     elapsed: start.duration(to: clock.now),
                 )
             }
-            nextBackoff = overrideBackoff ?? backoff
             attempt = Attempt(
                 index: attemptIndex,
                 elapsed: start.duration(to: clock.now),
@@ -148,10 +151,12 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
             switch decisionResult {
             case .stop:
                 throw error
-            case .retry(let errorBackoff):
-                nextBackoff = errorBackoff
-                underlyingError = error
+            case .retry:
+                nextBackoff = backoff
+            case .retryWith(let override):
+                nextBackoff = override
             }
+            underlyingError = error
         }
 
         let elapsedBeforeBackoff = start.duration(to: clock.now)
@@ -196,7 +201,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 
 /// Convenience overload for `RetryResult`-based polling/retry flows with a default backoff and error predicate.
 /// A failure that exhausts either budget is rethrown without calling `shouldRetry`.
-public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
+public nonisolated(nonsending) func withRetry<R: ~Copyable, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
@@ -210,17 +215,21 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
         backoff: backoff,
         clock: clock,
         decision: { error, attempt in
-            await shouldRetry(error, attempt) ? .retry(backoff: backoff) : .stop
+            await shouldRetry(error, attempt) ? .retry : .stop
         },
         operation: operation,
     )
 }
 
+// Keep the parameter lists aligned so Swift prefers the polling overload for RetryResult<R>.
+
 /// Execute an async operation with error-based retry logic, inheriting the caller's actor isolation.
+/// Returning `.retry` from `decision` uses `backoff`. A per-retry override applies only once.
 /// A failure that exhausts either budget is rethrown without calling `decision`.
-public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
+public nonisolated(nonsending) func withRetry<R: ~Copyable, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
+    backoff: Backoff = .none,
     clock: C = ContinuousClock(),
     decision: (any Error, Attempt) async -> RetryDecision,
     operation: () async throws -> R,
@@ -228,7 +237,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     try await withRetry(
         attempts: attempts,
         elapsed: elapsed,
-        backoff: .none,
+        backoff: backoff,
         clock: clock,
         decision: decision,
         operation: { .done(try await operation()) },
@@ -237,7 +246,7 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
 
 /// Convenience overload for error-based retry flows with a fixed backoff plan and predicate.
 /// A failure that exhausts either budget is rethrown without calling `shouldRetry`.
-public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
+public nonisolated(nonsending) func withRetry<R: ~Copyable, C: Clock<Duration>>(
     attempts: AttemptLimit = .max(3),
     elapsed: ElapsedLimit = .unlimited,
     backoff: Backoff = .none,
@@ -248,9 +257,10 @@ public nonisolated(nonsending) func withRetry<R, C: Clock<Duration>>(
     try await withRetry(
         attempts: attempts,
         elapsed: elapsed,
+        backoff: backoff,
         clock: clock,
         decision: { error, attempt in
-            await shouldRetry(error, attempt) ? .retry(backoff: backoff) : .stop
+            await shouldRetry(error, attempt) ? .retry : .stop
         },
         operation: operation,
     )
