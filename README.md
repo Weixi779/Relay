@@ -9,6 +9,43 @@ Control retries, deadlines and overlapping work in Swift. Combine small function
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+ · No external dependencies
 
+## Installation
+
+**Xcode** — Add `https://github.com/Weixi779/Relay.git` as a package dependency starting at 2.0.0. Link `Relay` to your app. Link `Relay` and `RelayTesting` to your test target for virtual time.
+
+**SwiftPM** — In an empty directory, save this as `Package.swift`. In an existing package, copy the dependency and the product entries into the corresponding targets.
+
+```swift
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "Example",
+    platforms: [.iOS(.v18), .macOS(.v15), .tvOS(.v18), .watchOS(.v11)],
+    dependencies: [
+        .package(url: "https://github.com/Weixi779/Relay.git", from: "2.0.0"),
+    ],
+    targets: [
+        .target(name: "Example", dependencies: [
+            .product(name: "Relay", package: "Relay"),
+        ]),
+        .testTarget(name: "ExampleTests", dependencies: [
+            "Example",
+            .product(name: "Relay", package: "Relay"),
+            .product(name: "RelayTesting", package: "Relay"),
+        ]),
+    ]
+)
+```
+
+## First run
+
+1. Create `Sources/Example` and `Tests/ExampleTests`.
+2. Save the next block as `Sources/Example/ImageLoader.swift`.
+3. Save the [virtual clock test](#testing) as `Tests/ExampleTests/RetryTests.swift`. Run `swift test` from the directory containing `Package.swift`. Expect three passing tests. The retry test covers ten virtual seconds without a real delay.
+
+Import `Relay` in each source file that uses it. The main library uses the Swift standard library and `Synchronization`. `RelayTesting` also uses `Dispatch`. Neither product requires Foundation.
+
 ## Share a download
 
 Four views request the same image. Share one download and leave three permits for other images. Keep a single `ImageLoader` across views so their calls meet in the same group.
@@ -48,23 +85,6 @@ Only the first closure runs for each ID. Cancelling one caller stops its wait. T
 | Only the newest pending save should run next | [`KeepLatest`](Sources/Relay/Coordination/KeepLatest.swift) |
 | Only the latest search may update the UI | [`Latest`](Sources/Relay/Coordination/Latest.swift) |
 | A test needs to skip real delays | [`withTestClock` · `withTestScheduler`](Sources/RelayTesting/TestScheduler.swift) |
-
-## Installation
-
-Add the dependency to your SwiftPM manifest. The repository is still named Resilience.
-
-```swift
-.package(url: "https://github.com/Weixi779/Resilience.git", from: "2.0.0")
-```
-
-Use the first product in the app target and both in tests that use the virtual clock.
-
-```swift
-.product(name: "Relay", package: "Resilience"),
-.product(name: "RelayTesting", package: "Resilience"),
-```
-
-Import `Relay` in the examples below. The library uses the Swift standard library and `Synchronization`. `RelayTesting` also uses `Dispatch`. Neither product requires Foundation.
 
 ## Retry and timeout
 
@@ -241,12 +261,23 @@ Copies share the same issuer. Issuing a new ticket, calling `invalidate()`, or r
 
 ## Testing
 
-Relay defaults to `ContinuousClock`. Pass the clock from `withTestClock` to the request to test ten seconds of backoff without waiting ten real seconds.
+The first test calls the image loader twice in sequence. A completed download leaves the group, so the next call fetches again. Replace `Example` with your app module when adapting this test.
+
+For one operation, pass the clock from `withTestClock` to `withRetry`. For several operations, register each one with `scheduler.addTask { clock in … }`. The closure receives the shared clock. Pass it to every time-based call you want to control, including nested timeouts.
 
 ```swift
 import Relay
 import RelayTesting
 import Testing
+@testable import Example
+
+@Test func completedDownloadsAreNotCached() async throws {
+    let loader = ImageLoader()
+    let first = try await loader.load(id: "cover") { _ in [1] }
+    let next = try await loader.load(id: "cover") { _ in [2] }
+    #expect(first == [1])
+    #expect(next == [2])
+}
 
 @Test func retryWithoutRealDelay() async throws {
     let value = try await withTestClock { clock in
@@ -264,13 +295,26 @@ import Testing
     }
     #expect(value == 42)
 }
+
+@Test func twoRequestsShareOneTimeline() async throws {
+    try await withTestScheduler { scheduler in
+        scheduler.addTask { clock in
+            try await clock.sleep(for: .seconds(2))
+            #expect(clock.now.offset == .seconds(2))
+        }
+        scheduler.addTask { clock in
+            try await clock.sleep(for: .seconds(1))
+            #expect(clock.now.offset == .seconds(1))
+        }
+    }
+}
 ```
 
-For requests sharing a clock, register operations synchronously with `scheduler.addTask` inside `withTestScheduler`. Each time the controlled queue drains, the scheduler wakes the earliest sleeper. It cannot guarantee the order of work on `MainActor`, external I/O, or independent tasks.
+Registration is synchronous. The tasks start after registration ends. Each time the controlled queue drains, the scheduler wakes the earliest sleeper. In this example the second task wakes first. Work on `MainActor`, external I/O and independent tasks can run outside that ordering.
 
 ## Upgrading from 1.0
 
-The repository URL stays the same. Change the SwiftPM product and `import Resilience` to `Relay`. Check your deployment targets before upgrading.
+Replace the old package URL with `https://github.com/Weixi779/Relay.git`, use `package: "Relay"` in product dependencies and change `import Resilience` to `import Relay`. Check your deployment targets before upgrading.
 
 | Resilience 1.0 | Relay 2.0 |
 | --- | --- |

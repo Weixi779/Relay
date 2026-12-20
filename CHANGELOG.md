@@ -2,7 +2,7 @@
 
 [English guide](README.md) · [中文指南](README-zh.md) · [Design notes](ROADMAP.md)
 
-Relay 2.0 replaces the Resilience module. The SwiftPM repository URL stays the same.
+Relay 2.0 replaces the Resilience module. Update the SwiftPM URL to `https://github.com/Weixi779/Relay.git` and use `package: "Relay"` in product dependencies.
 
 ## Upgrading from 1.0.0
 

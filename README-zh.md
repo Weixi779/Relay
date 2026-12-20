@@ -9,6 +9,43 @@
 
 Swift 6.2+ · iOS 18+ · macOS 15+ · tvOS 18+ · watchOS 11+ · 零外部依赖
 
+## 安装
+
+**Xcode** 里添加包依赖 `https://github.com/Weixi779/Relay.git`，起始版本选 2.0.0。应用 target 添加 `Relay`，使用虚拟时间的测试 target 同时添加 `Relay` 和 `RelayTesting`。
+
+**SwiftPM** 用户可以在空目录里把下面的内容保存为 `Package.swift`。已有项目只需要合并包依赖和对应 target 的产品依赖。
+
+```swift
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "Example",
+    platforms: [.iOS(.v18), .macOS(.v15), .tvOS(.v18), .watchOS(.v11)],
+    dependencies: [
+        .package(url: "https://github.com/Weixi779/Relay.git", from: "2.0.0"),
+    ],
+    targets: [
+        .target(name: "Example", dependencies: [
+            .product(name: "Relay", package: "Relay"),
+        ]),
+        .testTarget(name: "ExampleTests", dependencies: [
+            "Example",
+            .product(name: "Relay", package: "Relay"),
+            .product(name: "RelayTesting", package: "Relay"),
+        ]),
+    ]
+)
+```
+
+## 跑通第一个例子
+
+1. 创建 `Sources/Example` 和 `Tests/ExampleTests` 两个目录。
+2. 把下面的图片下载示例保存为 `Sources/Example/ImageLoader.swift`。
+3. 把[虚拟时钟测试](#测试)保存为 `Tests/ExampleTests/RetryTests.swift`。在 `Package.swift` 所在目录执行 `swift test`。预计通过 3 个测试，其中重试测试走过 10 秒虚拟时间，无需实际等待。
+
+每个使用 Relay 的源码文件都需要 `import Relay`。主库使用 Swift 标准库和 `Synchronization`，`RelayTesting` 额外使用 `Dispatch`，两个产品都无需 Foundation。
+
 ## 四个视图请求同一张图
 
 让四个视图共用一个 `ImageLoader`。先按图片 ID 合并，再申请下载名额。四个重叠的请求只下载一次，另外三张图仍可同时下载。
@@ -48,23 +85,6 @@ struct ImageLoader: Sendable {
 | 当前保存结束后，只保存最新的待写入草稿 | [`KeepLatest`](Sources/Relay/Coordination/KeepLatest.swift) |
 | 只有最新搜索的结果可以更新界面 | [`Latest`](Sources/Relay/Coordination/Latest.swift) |
 | 测试中跳过真实等待时间 | [`withTestClock` · `withTestScheduler`](Sources/RelayTesting/TestScheduler.swift) |
-
-## 安装
-
-在 SwiftPM 依赖中添加仓库。仓库名仍为 Resilience。
-
-```swift
-.package(url: "https://github.com/Weixi779/Resilience.git", from: "2.0.0")
-```
-
-应用 target 使用第一项，使用虚拟时钟的测试 target 添加两项。
-
-```swift
-.product(name: "Relay", package: "Resilience"),
-.product(name: "RelayTesting", package: "Resilience"),
-```
-
-以下示例默认导入 `Relay`。主库使用 Swift 标准库和 `Synchronization`，`RelayTesting` 额外使用 `Dispatch`。两个产品都无需 Foundation。
 
 ## 重试与超时
 
@@ -241,12 +261,23 @@ final class SearchModel {
 
 ## 测试
 
-生产环境默认使用 `ContinuousClock`。测试里用 `withTestClock` 创建独立的虚拟时钟，显式传给请求。下面的重试经过了 10 秒虚拟时间，测试无需实际等待。
+第一个测试连续两次读取同一张图片。第一次下载完成后，合并器就移除了这个 key，第二次会重新下载。在自己的项目中，请将 `Example` 换成被测模块名。
+
+测试单个操作时，把 `withTestClock` 提供的时钟传给 `withRetry`。测试多个操作时，用 `scheduler.addTask { clock in … }` 逐个登记。每个闭包都通过参数拿到同一条时间线上的时钟。每一层涉及时间的调用都要显式传入这个时钟，包括嵌套的超时操作。
 
 ```swift
 import Relay
 import RelayTesting
 import Testing
+@testable import Example
+
+@Test func completedDownloadsAreNotCached() async throws {
+    let loader = ImageLoader()
+    let first = try await loader.load(id: "cover") { _ in [1] }
+    let next = try await loader.load(id: "cover") { _ in [2] }
+    #expect(first == [1])
+    #expect(next == [2])
+}
 
 @Test func retryWithoutRealDelay() async throws {
     let value = try await withTestClock { clock in
@@ -264,13 +295,26 @@ import Testing
     }
     #expect(value == 42)
 }
+
+@Test func twoRequestsShareOneTimeline() async throws {
+    try await withTestScheduler { scheduler in
+        scheduler.addTask { clock in
+            try await clock.sleep(for: .seconds(2))
+            #expect(clock.now.offset == .seconds(2))
+        }
+        scheduler.addTask { clock in
+            try await clock.sleep(for: .seconds(1))
+            #expect(clock.now.offset == .seconds(1))
+        }
+    }
+}
 ```
 
-多个请求共享时间时，用 `withTestScheduler` 同步调用 `scheduler.addTask` 登记操作。受控队列清空后，每次只唤醒一个最早到期的等待。跨到 `MainActor`、外部 I/O 或独立任务后，调度器无法保证这些工作的执行顺序。
+登记闭包同步执行，全部登记完成后任务才启动。受控队列清空时，调度器唤醒最早到期的等待者。上例中第二个任务先醒来。调度器无法保证 `MainActor`、外部 I/O 或独立任务的执行顺序。
 
 ## 从 1.0 迁移
 
-仓库地址保持不变。把 SwiftPM 产品换成 `Relay`，将 `import Resilience` 改成 `import Relay`。升级前先核对最低系统版本。
+把包地址更新为 `https://github.com/Weixi779/Relay.git`，产品名和 `package:` 参数都改为 `"Relay"`，将 `import Resilience` 改成 `import Relay`。升级前先核对最低系统版本。
 
 | Resilience 1.0 | Relay 2.0 |
 | --- | --- |
