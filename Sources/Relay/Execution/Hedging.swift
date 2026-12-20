@@ -16,7 +16,7 @@ private enum HedgeEvent<R: Sendable>: Sendable {
 ///
 /// Each attempt preserves the closure's actor isolation. Use the overload that takes
 /// an `Attempt` to select a different replica for each request.
-public func withHedging<R: Sendable, C: Clock<Duration>>(
+public nonisolated(nonsending) func withHedging<R: Sendable, C: Clock<Duration>>(
     maxAttempts: Int = 2,
     delay: Backoff = .constant(.milliseconds(100)),
     clock: C = ContinuousClock(),
@@ -53,7 +53,7 @@ public func withHedging<R: Sendable, C: Clock<Duration>>(
 /// - Returns: The result of the first attempt to succeed.
 /// - Throws: `CancellationError` if the parent task is cancelled or an attempt reports cancellation,
 ///   the last error if every attempt fails, or an error from the current hedge timer.
-public func withHedging<R: Sendable, C: Clock<Duration>>(
+public nonisolated(nonsending) func withHedging<R: Sendable, C: Clock<Duration>>(
     maxAttempts: Int = 2,
     delay: Backoff = .constant(.milliseconds(100)),
     clock: C = ContinuousClock(),

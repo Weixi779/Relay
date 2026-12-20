@@ -43,7 +43,7 @@ private enum TimeoutRaceResult<R: Sendable>: Sendable {
 /// - Throws: `CancellationError` on external cancellation or when the operation reports cancellation,
 ///   `TimeoutError` when the timeout elapses, or an error thrown by the clock or by `operation`
 ///   before the deadline.
-public func withTimeout<R: Sendable, C: Clock<Duration>>(
+public nonisolated(nonsending) func withTimeout<R: Sendable, C: Clock<Duration>>(
     after duration: Duration,
     clock: C = ContinuousClock(),
     @_inheritActorContext operation: sending @escaping @isolated(any) () async throws -> R,
