@@ -9,7 +9,7 @@
 /// Upper bound for backoff durations (~31.7 million years), kept well below `Int64.max`
 /// so converting from `Double` seconds and subsequent arithmetic never trap.
 let maxSafeBackoffSeconds: Double = 1e15
-let maxSafeBackoffDuration: Duration = .seconds(1_000_000_000_000_000)
+let maxSafeBackoffDuration: Duration = .seconds(maxSafeBackoffSeconds)
 
 func preconditionNonNegative(_ duration: Duration, name: String) {
     precondition(duration >= .zero, "\(name) must be >= 0")
